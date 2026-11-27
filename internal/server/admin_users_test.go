@@ -477,8 +477,9 @@ func TestAdminUserQuotaVariants(t *testing.T) {
 func TestAdminUserSetEmail(t *testing.T) {
 	env := adminTestNewApp(t, Config{})
 	adminCookie := env.registerAdmin(t, "root@example.com", "rootpass123")
-	userID, _ := env.addUser(t, "plain@example.com")
+	userID, userCookie := env.addUser(t, "plain@example.com")
 	env.addUser(t, "taken@example.com")
+	env.addAPIKey(t, userID)
 
 	// 先放一条一次性令牌，改邮箱后必须被清掉。
 	if _, err := env.app.db.Exec(`INSERT INTO "AccountToken"
@@ -508,6 +509,23 @@ func TestAdminUserSetEmail(t *testing.T) {
 	if tokens != 0 {
 		t.Fatalf("改邮箱后该用户的一次性令牌应被清空，实际 %d", tokens)
 	}
+	var sessionVersion int64
+	if err := env.app.db.QueryRow(`SELECT sessionVersion FROM "User" WHERE id = ?`, userID).Scan(&sessionVersion); err != nil {
+		t.Fatalf("读取 sessionVersion 失败: %v", err)
+	}
+	if sessionVersion != 1 {
+		t.Fatalf("改邮箱应使 sessionVersion 变为 1，实际 %d", sessionVersion)
+	}
+	var activeKeys int64
+	if err := env.app.db.QueryRow(`SELECT COUNT(*) FROM "ApiKey" WHERE userId = ? AND revokedAt IS NULL`, userID).Scan(&activeKeys); err != nil {
+		t.Fatalf("读取 API Key 失败: %v", err)
+	}
+	if activeKeys != 0 {
+		t.Fatalf("改邮箱应撤销全部 API Key，仍有效 %d 个", activeKeys)
+	}
+	if stale := env.do(t, http.MethodGet, "/api/auth/me", nil, adminTestCookieAuth(userCookie)); stale.Code != http.StatusUnauthorized {
+		t.Fatalf("改邮箱后旧会话应为 401，实际 %d: %s", stale.Code, stale.Body.String())
+	}
 	row := adminTestMustOne(t, env.auditRowsFor(t, auditActionAdminUserEmailUpdate), auditActionAdminUserEmailUpdate)
 	if !strings.Contains(row.Detail.String, "previous=plain@example.com") || !strings.Contains(row.Detail.String, "changed=true") {
 		t.Fatalf("审计 detail 应记录前后值与 changed: %q", row.Detail.String)
@@ -526,6 +544,12 @@ func TestAdminUserSetEmail(t *testing.T) {
 		map[string]any{"operation": "set_email", "email": "RENAMED@example.com"}, adminTestCookieAuth(adminCookie))
 	if recorder.Code != http.StatusOK || adminTestBool(t, adminTestJSON(t, recorder), "changed") {
 		t.Fatalf("相同邮箱应为 200 changed=false，实际 %d %s", recorder.Code, recorder.Body.String())
+	}
+	if err := env.app.db.QueryRow(`SELECT sessionVersion FROM "User" WHERE id = ?`, userID).Scan(&sessionVersion); err != nil {
+		t.Fatalf("读取 sessionVersion 失败: %v", err)
+	}
+	if sessionVersion != 1 {
+		t.Fatalf("相同邮箱不应再次递增 sessionVersion，实际 %d", sessionVersion)
 	}
 
 	// 与其他账号冲突 → 409 EMAIL_EXISTS。

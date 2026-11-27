@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -21,6 +22,58 @@ func passwordChangeNew(t *testing.T, app *App, cookie *http.Cookie, payload any,
 		merged["Cookie"] = cookie.Name + "=" + cookie.Value
 	}
 	return coreDo(t, app.Handler(), http.MethodPost, "/api/auth/change-password", payload, merged)
+}
+
+func TestMustChangePasswordBlocksAPIUntilChanged(t *testing.T) {
+	app := coreTestApp(t, Config{})
+	_, cookie := coreRegister(t, app, "pending@example.com", "secret123")
+	rawKey := passwordCreateAPIKey(t, app, cookie, "ci")
+	if _, err := app.db.Exec(`UPDATE "User" SET mustChangePassword = 1 WHERE email = ?`, "pending@example.com"); err != nil {
+		t.Fatalf("设置 mustChangePassword 失败: %v", err)
+	}
+
+	me := coreDo(t, app.Handler(), http.MethodGet, "/api/auth/me", nil, coreCookieHeader(cookie))
+	if me.status != http.StatusOK {
+		t.Fatalf("强制改密时仍应能读取当前用户: %d %v", me.status, me.body)
+	}
+	config := coreDo(t, app.Handler(), http.MethodGet, "/api/config", nil, coreCookieHeader(cookie))
+	if config.status != http.StatusOK {
+		t.Fatalf("强制改密时仍应能读取公开配置: %d %v", config.status, config.body)
+	}
+
+	images := coreDo(t, app.Handler(), http.MethodGet, "/api/images", nil, coreCookieHeader(cookie))
+	if images.status != http.StatusForbidden || coreErrorCode(t, images) != "PASSWORD_CHANGE_REQUIRED" {
+		t.Fatalf("强制改密时应拒绝图库接口: %d %v", images.status, images.body)
+	}
+	created := coreDo(t, app.Handler(), http.MethodPost, "/api/apikeys",
+		map[string]string{"name": "later"}, coreCookieHeader(cookie))
+	if created.status != http.StatusForbidden || coreErrorCode(t, created) != "PASSWORD_CHANGE_REQUIRED" {
+		t.Fatalf("强制改密时应拒绝创建 API Key: %d %v", created.status, created.body)
+	}
+	byKey := coreDo(t, app.Handler(), http.MethodGet, "/api/images", nil,
+		map[string]string{"Authorization": "Bearer " + rawKey})
+	if byKey.status != http.StatusForbidden || coreErrorCode(t, byKey) != "PASSWORD_CHANGE_REQUIRED" {
+		t.Fatalf("强制改密时应拒绝已有 API Key: %d %v", byKey.status, byKey.body)
+	}
+
+	changed := passwordChangeNew(t, app, cookie,
+		map[string]string{"oldPassword": "secret123", "newPassword": "brand-new-secret"}, nil)
+	if changed.status != http.StatusOK {
+		t.Fatalf("改密应当成功: %d %v", changed.status, changed.body)
+	}
+	var fresh *http.Cookie
+	for _, candidate := range changed.cookies {
+		if candidate.Name == app.cfg.AuthCookieName && candidate.Value != "" && candidate.MaxAge >= 0 {
+			fresh = candidate
+		}
+	}
+	if fresh == nil {
+		t.Fatalf("改密成功后必须重签 Cookie: %v", changed.cookies)
+	}
+	after := coreDo(t, app.Handler(), http.MethodGet, "/api/images", nil, coreCookieHeader(fresh))
+	if after.status != http.StatusOK {
+		t.Fatalf("改密后图库接口应恢复: %d %v", after.status, after.body)
+	}
 }
 
 func TestChangePasswordKeepsCurrentSessionAndAPIKeys(t *testing.T) {
@@ -214,5 +267,143 @@ func TestChangePasswordConcurrentHasSingleWinner(t *testing.T) {
 	}
 	if state.activeKeys != 1 {
 		t.Fatalf("新路径改密后 API Key 必须保留: %d", state.activeKeys)
+	}
+}
+
+// TestMustChangePasswordKeepsRecoveryAndHeadExempt 固定门禁的明确豁免：
+//   - GET 豁免同样适用于 HEAD（me/config/health）；
+//   - 公开找回入口保留各自的输入校验、限流与令牌校验，不被门禁拦成 403；
+//   - 图库与凭据管理仍被拦下。
+func TestMustChangePasswordKeepsRecoveryAndHeadExempt(t *testing.T) {
+	app := coreTestApp(t, Config{})
+	_, cookie := coreRegister(t, app, "pending-exempt@example.com", "secret123")
+	if _, err := app.db.Exec(`UPDATE "User" SET mustChangePassword = 1 WHERE email = ?`, "pending-exempt@example.com"); err != nil {
+		t.Fatalf("设置 mustChangePassword 失败: %v", err)
+	}
+	auth := coreCookieHeader(cookie)
+
+	for _, target := range []string{"/api/auth/me", "/api/config", "/api/health"} {
+		head := coreDo(t, app.Handler(), http.MethodHead, target, nil, auth)
+		if head.status != http.StatusOK {
+			t.Fatalf("HEAD %s 应与 GET 同规则豁免: status=%d body=%v", target, head.status, head.body)
+		}
+	}
+
+	// 找回密码：非法邮箱仍是 400 INVALID_EMAIL，未配置邮件仍是 503 MAIL_UNAVAILABLE。
+	invalidEmail := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/forgot-password",
+		map[string]string{"email": "not-an-email"}, auth)
+	if invalidEmail.status != http.StatusBadRequest || coreErrorCode(t, invalidEmail) != "INVALID_EMAIL" {
+		t.Fatalf("非法邮箱应仍是 400 INVALID_EMAIL: %d %v", invalidEmail.status, invalidEmail.body)
+	}
+	forgot := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/forgot-password",
+		map[string]string{"email": "pending-exempt@example.com"}, auth)
+	if forgot.status != http.StatusServiceUnavailable || coreErrorCode(t, forgot) != "MAIL_UNAVAILABLE" {
+		t.Fatalf("未配置邮件时应保持 503 MAIL_UNAVAILABLE: %d %v", forgot.status, forgot.body)
+	}
+
+	// 重置密码：令牌与密码校验照旧，不是门禁 403。
+	reset := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/reset-password",
+		map[string]string{"token": "not-a-token", "password": "brand-new-secret"}, auth)
+	if reset.status != http.StatusBadRequest || coreErrorCode(t, reset) != "INVALID_TOKEN" {
+		t.Fatalf("非法令牌应仍是 400 INVALID_TOKEN: %d %v", reset.status, reset.body)
+	}
+	weak := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/reset-password",
+		map[string]string{"token": "not-a-token", "password": "123"}, auth)
+	if weak.status != http.StatusBadRequest || coreErrorCode(t, weak) != "INVALID_PASSWORD" {
+		t.Fatalf("密码位数不足应仍是 400 INVALID_PASSWORD: %d %v", weak.status, weak.body)
+	}
+
+	images := coreDo(t, app.Handler(), http.MethodGet, "/api/images", nil, auth)
+	if images.status != http.StatusForbidden || coreErrorCode(t, images) != "PASSWORD_CHANGE_REQUIRED" {
+		t.Fatalf("图库接口仍应 403 PASSWORD_CHANGE_REQUIRED: %d %v", images.status, images.body)
+	}
+	keys := coreDo(t, app.Handler(), http.MethodGet, "/api/apikeys", nil, auth)
+	if keys.status != http.StatusForbidden || coreErrorCode(t, keys) != "PASSWORD_CHANGE_REQUIRED" {
+		t.Fatalf("API Key 管理仍应 403 PASSWORD_CHANGE_REQUIRED: %d %v", keys.status, keys.body)
+	}
+
+	// 带待改密 Cookie 也能用邮件令牌真正重置密码（不需要真实 SMTP）：成功路径照旧清标记。
+	var userID int64
+	if err := app.db.QueryRow(`SELECT id FROM "User" WHERE email = ?`, "pending-exempt@example.com").Scan(&userID); err != nil {
+		t.Fatalf("读取账号 id 失败: %v", err)
+	}
+	rawToken := strings.Repeat("d", 64)
+	coreInsertAccountToken(t, app, userID, accountTokenPurposePasswordReset, rawToken,
+		"pending-exempt@example.com", "pending-exempt@example.com", 0,
+		coreTimestamp(time.Now().Add(time.Minute)))
+	resetOK := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/reset-password",
+		map[string]string{"token": rawToken, "password": "brand-new-secret"}, auth)
+	if resetOK.status != http.StatusOK {
+		t.Fatalf("待改密会话应能用邮件令牌重置密码: %d %v", resetOK.status, resetOK.body)
+	}
+	var (
+		mustChange int
+		version    int64
+	)
+	if err := app.db.QueryRow(`SELECT mustChangePassword, sessionVersion FROM "User" WHERE id = ?`, userID).
+		Scan(&mustChange, &version); err != nil {
+		t.Fatalf("读取重置后的账号状态失败: %v", err)
+	}
+	if mustChange != 0 || version != 1 {
+		t.Fatalf("重置后应清 mustChangePassword 且 sessionVersion=1: mustChange=%d version=%d", mustChange, version)
+	}
+}
+
+// TestPasswordChangeGateKeepsPublicAuthEntries 固定公开认证入口的豁免边界：
+// 登录与注册是公开入口，即使请求恰好带着待改密 Cookie，也继续按原有规则校验
+// （状态码与错误码不变），门禁不得把它们改写成 403 PASSWORD_CHANGE_REQUIRED。
+// 同时断言登录不会绕过门禁：新签发的 Cookie 仍然受待改密限制。
+func TestPasswordChangeGateKeepsPublicAuthEntries(t *testing.T) {
+	app := coreTestApp(t, Config{})
+	_, cookie := coreRegister(t, app, "pending-public@example.com", "secret123")
+	if _, err := app.db.Exec(`UPDATE "User" SET mustChangePassword = 1 WHERE email = ?`, "pending-public@example.com"); err != nil {
+		t.Fatalf("设置 mustChangePassword 失败: %v", err)
+	}
+	auth := coreCookieHeader(cookie)
+
+	// 登录成功：与不带 Cookie 时同样的 200 + 重签 Cookie。
+	login := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/login",
+		map[string]string{"email": "pending-public@example.com", "password": "secret123"}, auth)
+	if login.status != http.StatusOK || login.body["ok"] != true {
+		t.Fatalf("待改密 Cookie 不得阻止登录: %d %v", login.status, login.body)
+	}
+	var fresh *http.Cookie
+	for _, candidate := range login.cookies {
+		if candidate.Name == app.cfg.AuthCookieName && candidate.Value != "" {
+			fresh = candidate
+		}
+	}
+	if fresh == nil {
+		t.Fatalf("登录成功必须签发 Cookie: %v", login.cookies)
+	}
+	// 登录只是重新签发同一会话版本，待改密状态没有解除。
+	gate := coreDo(t, app.Handler(), http.MethodGet, "/api/images", nil, coreCookieHeader(fresh))
+	if gate.status != http.StatusForbidden || coreErrorCode(t, gate) != "PASSWORD_CHANGE_REQUIRED" {
+		t.Fatalf("登录后的新 Cookie 仍应受门禁限制: %d %v", gate.status, gate.body)
+	}
+
+	// 登录失败仍是原有错误码，不是门禁的 403。
+	wrong := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/login",
+		map[string]string{"email": "pending-public@example.com", "password": "wrong-password"}, auth)
+	if wrong.status != http.StatusBadRequest || coreErrorCode(t, wrong) != "INVALID_CREDENTIALS" {
+		t.Fatalf("错误密码必须仍是 400 INVALID_CREDENTIALS: %d %v", wrong.status, wrong.body)
+	}
+
+	// 注册：非法邮箱仍是 400 INVALID_EMAIL；已有账号且缺激活码仍是 400 ACTIVATION_CODE_REQUIRED。
+	badEmail := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/register",
+		map[string]string{"email": "not-an-email", "password": "secret123"}, auth)
+	if badEmail.status != http.StatusBadRequest || coreErrorCode(t, badEmail) != "INVALID_EMAIL" {
+		t.Fatalf("非法邮箱注册必须仍是 400 INVALID_EMAIL: %d %v", badEmail.status, badEmail.body)
+	}
+	noCode := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/register",
+		map[string]string{"email": "another@example.com", "password": "secret123"}, auth)
+	if noCode.status != http.StatusBadRequest || coreErrorCode(t, noCode) != "ACTIVATION_CODE_REQUIRED" {
+		t.Fatalf("缺少激活码必须仍是 400 ACTIVATION_CODE_REQUIRED: %d %v", noCode.status, noCode.body)
+	}
+
+	// 豁免只覆盖公开入口：同一 Cookie 的业务请求仍然是 403。
+	again := coreDo(t, app.Handler(), http.MethodGet, "/api/images", nil, auth)
+	if again.status != http.StatusForbidden || coreErrorCode(t, again) != "PASSWORD_CHANGE_REQUIRED" {
+		t.Fatalf("业务接口仍应 403 PASSWORD_CHANGE_REQUIRED: %d %v", again.status, again.body)
 	}
 }

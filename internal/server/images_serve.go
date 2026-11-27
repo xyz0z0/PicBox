@@ -76,9 +76,18 @@ func (a *App) imagesHandleFile(w http.ResponseWriter, r *http.Request) {
 		private = true
 	}
 
-	if row.IsVisible == 0 {
-		a.imagesWritePlaceholder(w, r, variant)
-		return
+	if row.IsVisible == 0 && !private {
+		// Hidden images stay a placeholder for everyone except the uploader's
+		// own cookie. The dashboard and detail page load this same URL, and that
+		// request already carries the session cookie, so the owner can preview
+		// the real bytes. API keys do not count, matching /meta.
+		user, ok := a.authenticate(imagesDiscardResponse{}, r, false)
+		if ok && user != nil && user.ID == row.UploaderID {
+			private = true
+		} else {
+			a.imagesWritePlaceholder(w, r, variant)
+			return
+		}
 	}
 
 	relative := row.OriginalPath
@@ -110,8 +119,8 @@ func (a *App) imagesHandleFile(w http.ResponseWriter, r *http.Request) {
 
 	serveRequest := r
 	if private {
-		// A trashed image must be re-validated on every request; suppress cache
-		// validators so the owner also gets fresh bytes.
+		// Owner-only bytes (trash, or a hidden image) must be re-validated on
+		// every request; suppress cache validators so a shared ETag cannot 304.
 		cloned := r.Clone(r.Context())
 		cloned.Header.Del("If-None-Match")
 		cloned.Header.Del("If-Modified-Since")

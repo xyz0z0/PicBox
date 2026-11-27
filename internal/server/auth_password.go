@@ -29,6 +29,8 @@ type passwordChangePayload struct {
 // handleChangePassword 实现登录后改密：POST /api/auth/password。
 // 只接受登录 Cookie（不接受 API Key）；成功后递增 sessionVersion 并撤销该用户
 // 全部 API Key，因此旧 Cookie 与旧 Key 全部失效，且不签发新会话。
+// 新旧密码相同时返回 400 SAME_PASSWORD（与 /api/auth/change-password 同一语义）：
+// 强制改密必须真的换掉管理员发的临时密码，不允许“原样填回”就把标记清掉。
 func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if allowed, retryAfter := a.passwordLimiter.allow("ip:" + a.clientIP(r)); !allowed {
 		writeRateLimited(w, retryAfter)
@@ -83,6 +85,12 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if compareErr != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_CREDENTIALS", "当前密码不正确")
+		return
+	}
+	// 只在当前密码验证成功之后、任何数据库写入（重哈希与事务）之前拒绝相同新密码：
+	// 先验证旧密码才不泄露信息，提前拒绝才不改动密码、sessionVersion、Cookie 与 API Key。
+	if newPassword == currentPassword {
+		writeError(w, http.StatusBadRequest, "SAME_PASSWORD", "新密码不能与原密码相同")
 		return
 	}
 

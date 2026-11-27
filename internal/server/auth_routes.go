@@ -219,11 +219,30 @@ func (a *App) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	keyID := uuid.NewString()
 	createdAt := time.Now().UTC().Format(time.RFC3339)
 
-	if _, err := a.db.ExecContext(r.Context(),
+	// 写入时在同一条 SQL 语句里复核“认证解析时的 sessionVersion”：
+	// 管理员改邮箱/改密会在事务里先递增 sessionVersion 再撤销全部 Key，若这里不做条件写入，
+	// 一个在递增前完成认证的请求可以在撤销之后又插入一个全新有效的 Key（TOCTOU）。
+	// 条件 INSERT 与撤销语句由 SQLite 的写锁串行，顺序与撤销路径一致。
+	result, err := a.db.ExecContext(r.Context(),
 		`INSERT INTO "ApiKey" (id, userId, name, keyHash, prefix, createdAt, lastUsedAt, revokedAt)
-		 VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`,
-		keyID, user.ID, name, hashAPIKey(rawKey), rawKey[:10], createdAt); err != nil {
+		 SELECT ?, ?, ?, ?, ?, ?, NULL, NULL
+		 WHERE EXISTS (
+			SELECT 1 FROM "User" WHERE id = ? AND sessionVersion = ? AND disabledAt IS NULL
+		 )`,
+		keyID, user.ID, name, hashAPIKey(rawKey), rawKey[:10], createdAt,
+		user.ID, user.SessionVersion)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "保存 API Key 失败")
+		return
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "保存 API Key 失败")
+		return
+	}
+	if inserted == 0 {
+		// 会话在认证之后被失效（改密/改邮箱/禁用）：不得留下新的有效凭证。
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "未登录或登录已过期")
 		return
 	}
 

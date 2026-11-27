@@ -94,12 +94,23 @@ curl -fsSL https://raw.githubusercontent.com/xyz0z0/PicBox/main/scripts/install.
 
 - `POST /api/auth/change-password` `{oldPassword,newPassword}`：成功后重签**当前会话** Cookie
   （当前浏览器保持登录）、递增 `sessionVersion` 使其他设备旧 JWT 失效，并**保留 API Key**。
+  管理员建号时设置 `mustChangePassword`，服务端会限制该账号的 Cookie 和 API Key 的业务访问。
+  豁免包括 `/api/auth/me`、`/api/config`、`/api/health` 的 GET 和 HEAD 请求，以及登录、注册、退出、
+  两个改密入口、找回和重置密码；这些公开入口继续按各自原有规则校验输入、限流和凭据，不会因为
+  请求恰好带着待改密 Cookie 而被改成 403。管理端 `/api/admin/*` 不叠加改密门禁，继续按原有
+  「仅 Cookie 管理员」规则处理（非管理员 403 `FORBIDDEN`、API Key 401、未知路径/方法保持原有 404）。
 - `POST /api/auth/forgot-password` / `reset-password`：重置密码会撤销该账号全部 API Key
   （凭据被怀疑泄露时的路径）；未配置 SMTP 时返回 503 `MAIL_UNAVAILABLE`，
-  管理员仍可在用户管理里直接重置密码或改邮箱。前端读到 `mailEnabled:false` 时不会给出
-  这两个入口，所以默认部署不会把用户带进必然 503 的流程。
+  发送队列已满时返回 503 `MAIL_BUSY`（不区分邮箱是否存在）。
+  管理员仍可在用户管理里直接重置密码或改邮箱；**管理员改邮箱**会递增 `sessionVersion`、撤销该账号
+  全部 API Key 并删除其账号令牌。用户自助发起的改邮箱（`/api/auth/change-email/confirm`）确认后
+  同样递增 `sessionVersion`、退出当前会话，但**保留 API Key**。
+  前端读到 `mailEnabled:false` 时不会给出这两个入口，所以默认部署不会把用户带进必然 503 的流程。
+- 新建 API Key（POST `/api/apikeys`）在写入时复核会话版本和账号状态。若会话版本已经变化，
+  或账号在写入时已被禁用，返回 401 `UNAUTHORIZED`。
 - 旧 `POST /api/auth/password` 只作为历史内部入口保留（语义为「改密后撤销全部 Key 并退出登录」），
-  原版 UI 不调用它；新代码请用 `change-password`。
+  原版 UI 不调用它；新代码请用 `change-password`。新旧密码相同时返回 400 `SAME_PASSWORD`，
+  且不改动密码、`sessionVersion`、Cookie 或 API Key。
 
 ### 数据目录与 schema
 
@@ -192,6 +203,7 @@ PICBOX_DATA_DIR=/path/to/new-picbox-data ./dist/picbox
   超限返回 429 `RATE_LIMITED` + `Retry-After`，且不读取请求体、不写临时文件。
   频率桶不替代上面的单处理槽背压，两者同时生效。
 - 支持 JPEG、PNG、GIF 和 WebP（含动画 WebP）。SVG 拒绝。GIF 原图动画字节保留、缩略图取首帧。
+  隐藏图片对其他人返回固定 SVG 占位；上传者本人的登录 Cookie 读取原图和缩略图，响应为 `private, no-store`。API Key 不算本人。
 - 动画 WebP 的首帧按 RFC 9649 解码并合成到 `VP8X` 画布：支持 `ANMF` 帧偏移、`ALPH` +
   有损 VP8 帧与无损 VP8L 帧；只解码首帧，原图字节原样保存，数据库宽高记录画布尺寸。
   缩略图沿用不放大、最长边 400 的限制。

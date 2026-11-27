@@ -485,10 +485,16 @@ func TestImagesRestoreContract(t *testing.T) {
 			t.Fatalf("恢复后仍出现在回收站: %v", ids)
 		}
 		read := imgTrashTestDo(t, env, http.MethodGet, "/api/images/"+imageID+"?variant=original", "", ownerAuth)
-		// Visibility is preserved, so the hidden image still serves the fixed placeholder
-		// to everyone, including the owner; the bytes themselves are asserted above.
-		if read.Code != http.StatusOK || !strings.HasPrefix(read.Header().Get("Content-Type"), "image/svg+xml") {
-			t.Fatalf("恢复后读取隐藏图片应返回占位图: status=%d type=%q", read.Code, read.Header().Get("Content-Type"))
+		// 隐藏状态保留，但上传者自己的 Cookie 要拿到原图；其他人仍是占位图。
+		if read.Code != http.StatusOK || !bytes.Equal(read.Body.Bytes(), data) {
+			t.Fatalf("恢复后上传者应读到原图: status=%d type=%q len=%d", read.Code, read.Header().Get("Content-Type"), read.Body.Len())
+		}
+		if cacheControl := read.Header().Get("Cache-Control"); cacheControl != "private, no-store" {
+			t.Fatalf("上传者读取隐藏图片 Cache-Control = %q，期望 private, no-store", cacheControl)
+		}
+		anonymous := imgTrashTestDo(t, env, http.MethodGet, "/api/images/"+imageID+"?variant=original", "", imgTestAuth{})
+		if anonymous.Code != http.StatusOK || !strings.HasPrefix(anonymous.Header().Get("Content-Type"), "image/svg+xml") {
+			t.Fatalf("其他人读取隐藏图片应返回占位图: status=%d type=%q", anonymous.Code, anonymous.Header().Get("Content-Type"))
 		}
 	})
 

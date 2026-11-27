@@ -783,7 +783,9 @@ func (a *App) adminUserSetEmail(w http.ResponseWriter, r *http.Request, actor *U
 			writeError(w, http.StatusConflict, "EMAIL_EXISTS", "该邮箱已被其他账号使用")
 			return
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE "User" SET email = ? WHERE id = ?`, email, targetID); err != nil {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE "User" SET email = ?, sessionVersion = sessionVersion + 1 WHERE id = ?`,
+			email, targetID); err != nil {
 			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 				writeError(w, http.StatusConflict, "EMAIL_EXISTS", "该邮箱已被其他账号使用")
 				return
@@ -791,7 +793,14 @@ func (a *App) adminUserSetEmail(w http.ResponseWriter, r *http.Request, actor *U
 			writeError(w, http.StatusInternalServerError, "USER_UPDATE_FAILED", "保存邮箱失败，请稍后重试")
 			return
 		}
-		// 登录标识变了，此前签发的一次性令牌（找回密码/改邮箱）全部作废。
+		// 登录标识变了：旧会话、API Key、找回密码和改邮箱令牌全部作废。
+		// 只改邮箱、不踢掉已登录浏览器的话，拿到旧会话的人仍可以继续使用账号。
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE "ApiKey" SET revokedAt = ? WHERE userId = ? AND revokedAt IS NULL`,
+			coreNow(), targetID); err != nil {
+			writeError(w, http.StatusInternalServerError, "USER_UPDATE_FAILED", "保存邮箱失败，请稍后重试")
+			return
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM "AccountToken" WHERE userId = ?`, targetID); err != nil {
 			writeError(w, http.StatusInternalServerError, "USER_UPDATE_FAILED", "保存邮箱失败，请稍后重试")
 			return

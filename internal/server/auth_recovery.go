@@ -108,8 +108,11 @@ func (a *App) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 账号查询与投递都放到后台有界队列：公开接口的响应与耗时不能泄露邮箱是否已注册。
+	// 队列满时对任何邮箱都返回同一个 503，调用方可以重试，也不会被误导成「邮件已发出」。
 	if !a.enqueueRecoveryMail(mailJob{to: email, purpose: accountTokenPurposePasswordReset}) {
 		writeMailLog("找回密码任务入队失败（队列已满或正在关闭）", nil)
+		writeError(w, http.StatusServiceUnavailable, "MAIL_BUSY", "邮件发送繁忙，请稍后重试")
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

@@ -133,7 +133,8 @@ func New(cfg Config) (*App, error) {
 
 // Handler 返回带通用中间件的 HTTP 处理器。
 func (a *App) Handler() http.Handler {
-	return a.recoverPanics(a.enforceSameOriginWrites(a.commonHeaders(a.webUnknownNavigation(a.mux))))
+	return a.recoverPanics(a.enforceSameOriginWrites(a.commonHeaders(
+		a.enforcePasswordChange(a.webUnknownNavigation(a.mux)))))
 }
 
 // Close 先取消并等待后台任务（回收站清理、邮件投递）结束，再关闭数据库，可重复调用。
@@ -254,6 +255,74 @@ func isWriteMethod(method string) bool {
 	default:
 		return false
 	}
+}
+
+// enforcePasswordChange 把 mustChangePassword 做成服务端状态，而不是只靠工作台页面拦截。
+// 临时密码登录后，除了读取自己的资料、退出、修改密码、登录/注册等公开入口、公开配置、
+// 健康检查、两个公开找回入口，以及管理端之外，Cookie 和 API Key 都不能再操作图库或账号。
+//
+// 只有确实需要判定身份的请求才解析一次（resolveUserForGate：不写 lastUsedAt），
+// 结果通过 context 传给 handler 复用；非 /api/、无凭据、明确豁免的请求直接放行。
+func (a *App) enforcePasswordChange(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") || !requestHasCredentials(r, a.cfg.AuthCookieName) ||
+			passwordChangePublicExempt(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// 管理端整段交给原有 requireAdminSession 守卫：管理员改密前仍可用，普通 Cookie 得到
+		// 403 FORBIDDEN、Bearer 得到 401、未知路径/方法保持原有 404。门禁在这里不解析
+		// 身份也不改写错误码，否则会把管理端契约换成 PASSWORD_CHANGE_REQUIRED。
+		if strings.HasPrefix(r.URL.Path, "/api/admin/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		state := authStateFrom(r)
+		if state == nil {
+			state = &authRequestState{}
+		}
+		user, failure := a.resolveUserForGate(r, state)
+		if failure != nil || user == nil || !user.MustChangePassword {
+			next.ServeHTTP(w, r.WithContext(withAuthState(r.Context(), state)))
+			return
+		}
+		writeError(w, http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "请先修改密码后再继续使用")
+	})
+}
+
+func requestHasCredentials(r *http.Request, cookieName string) bool {
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		return true
+	}
+	cookie, err := r.Cookie(cookieName)
+	return err == nil && cookie.Value != ""
+}
+
+// passwordChangePublicExempt 列出与身份无关的明确豁免：读接口按 path 判断，
+// GET 与 HEAD 同规则（ServeMux 里 "GET /x" 同时匹配 HEAD）；登录、注册与找回/重置
+// 密码都是公开入口，继续按原有规则校验输入、限流与令牌，门禁不拦——即使请求恰好
+// 带着待改密 Cookie，也不能把它们的错误码换成 403 PASSWORD_CHANGE_REQUIRED。
+// 管理端按路径前缀在 enforcePasswordChange 里整段放行，由 requireAdminSession 判定。
+func passwordChangePublicExempt(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		switch r.URL.Path {
+		case "/api/auth/me", "/api/config", "/api/health":
+			return true
+		}
+	case http.MethodPost:
+		switch r.URL.Path {
+		case "/api/auth/logout",
+			"/api/auth/login",
+			"/api/auth/register",
+			"/api/auth/change-password",
+			"/api/auth/password",
+			"/api/auth/forgot-password",
+			"/api/auth/reset-password":
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) originAllowed(origin string, r *http.Request) bool {

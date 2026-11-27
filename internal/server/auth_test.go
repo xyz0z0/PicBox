@@ -691,3 +691,141 @@ func TestRateLimiterIsBounded(t *testing.T) {
 		t.Fatalf("限流 map 必须有界，实际 %d", size)
 	}
 }
+
+// ---- API Key 创建与使用时间的回归 ----
+
+// TestCreateAPIKeyRejectsStaleSession 覆盖“认证解析之后、写入之前 sessionVersion 被递增”的时窗：
+// 管理员改邮箱/改密会先递增 sessionVersion 再撤销全部 API Key，新 Key 不能在撤销之后落库。
+// 这里用请求级认证缓存把“递增之前解析出的账号”固定下来，等价于两个请求交错执行，
+// 不依赖并发调度时序。
+func TestCreateAPIKeyRejectsStaleSession(t *testing.T) {
+	app := coreTestApp(t, Config{})
+	_, cookie := coreRegister(t, app, "stale-key@example.com", "secret123")
+
+	probe := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	probe.AddCookie(cookie)
+	staleUser, failure := app.resolveUser(probe, false)
+	if failure != nil || staleUser == nil {
+		t.Fatalf("准备阶段读取账号失败: %v", failure)
+	}
+
+	// 管理员改邮箱/改密：在同一事务里递增 sessionVersion 并撤销全部 API Key。
+	if _, err := app.db.Exec(`UPDATE "User" SET sessionVersion = sessionVersion + 1 WHERE id = ?`, staleUser.ID); err != nil {
+		t.Fatalf("递增 sessionVersion 失败: %v", err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/api/apikeys", strings.NewReader(`{"name":"late"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.AddCookie(cookie)
+	state := &authRequestState{resolved: true, user: staleUser}
+	request = request.WithContext(withAuthState(request.Context(), state))
+	recorder := httptest.NewRecorder()
+	app.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("失效会话不得创建 API Key: status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var payload struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("错误响应不是合法 JSON: %v: %s", err, recorder.Body.String())
+	}
+	if payload.Error.Code != "UNAUTHORIZED" {
+		t.Fatalf("失效会话的错误码应为 UNAUTHORIZED: %s", recorder.Body.String())
+	}
+
+	var active int64
+	if err := app.db.QueryRow(`SELECT COUNT(*) FROM "ApiKey" WHERE userId = ? AND revokedAt IS NULL`, staleUser.ID).Scan(&active); err != nil {
+		t.Fatalf("读取 API Key 数量失败: %v", err)
+	}
+	if active != 0 {
+		t.Fatalf("撤销之后不得留下新的有效 API Key，实际 %d 个", active)
+	}
+}
+
+// coreAPIKeyUsageProbe 用 SQLite 触发器统计 ApiKey.lastUsedAt 的写入次数，
+// 让“每请求最多写一次”可以从外部断言，而不是只靠读代码。
+func coreAPIKeyUsageProbe(t *testing.T, app *App) func() int {
+	t.Helper()
+	for _, statement := range []string{
+		`CREATE TABLE core_apikey_usage_probe (writes INTEGER NOT NULL)`,
+		`INSERT INTO core_apikey_usage_probe (writes) VALUES (0)`,
+		`CREATE TRIGGER core_apikey_usage_probe_trigger AFTER UPDATE OF lastUsedAt ON "ApiKey"
+		 BEGIN UPDATE core_apikey_usage_probe SET writes = writes + 1; END`,
+	} {
+		if _, err := app.db.Exec(statement); err != nil {
+			t.Fatalf("安装 lastUsedAt 探针失败: %v", err)
+		}
+	}
+	return func() int {
+		t.Helper()
+		var writes int
+		if err := app.db.QueryRow(`SELECT writes FROM core_apikey_usage_probe`).Scan(&writes); err != nil {
+			t.Fatalf("读取 lastUsedAt 探针失败: %v", err)
+		}
+		return writes
+	}
+}
+
+// TestAPIKeyUsageRecordedOnlyByBearerEntries 固定请求级认证复用后的写入边界：
+// 改密门禁预检、拒绝 Bearer 的路由和公开图片都不写 lastUsedAt；
+// 真正接受 Bearer 的入口每请求只写一次。
+func TestAPIKeyUsageRecordedOnlyByBearerEntries(t *testing.T) {
+	env := imgTestNewApp(t, Config{})
+	userID, cookie := env.addUser(t, "usage@example.com")
+	rawKey := env.addAPIKey(t, userID)
+	writes := coreAPIKeyUsageProbe(t, env.app)
+
+	// 1) 拒绝 Bearer 的路由：保持既有 401 文案，且预检不写 lastUsedAt。
+	rejected := env.do(t, http.MethodPost, "/api/apikeys", strings.NewReader(`{"name":"x"}`), "application/json", imgTestBearerAuth(rawKey))
+	if rejected.Code != http.StatusUnauthorized {
+		t.Fatalf("API Key 管理接口应拒绝 Bearer: status=%d body=%s", rejected.Code, rejected.Body.String())
+	}
+	if got := writes(); got != 0 {
+		t.Fatalf("拒绝 Bearer 的路由不得写 lastUsedAt，实际写入 %d 次", got)
+	}
+
+	// 2) 公开的可见图片：字节接口不解析身份，预检同样不得写 lastUsedAt。
+	auth := imgTestCookieAuth(cookie)
+	uploaded := env.upload(t, auth, imgTestUploadOptions{FileName: "usage.png", Data: imgTestPNG(t, 8, 8)})
+	if uploaded.Code != http.StatusOK {
+		t.Fatalf("上传测试图片失败: status=%d body=%s", uploaded.Code, uploaded.Body.String())
+	}
+	imageID := imgTestMustImageID(t, imgTestJSON(t, uploaded))
+	public := env.do(t, http.MethodGet, "/api/images/"+imageID+"?variant=original", nil, "", imgTestBearerAuth(rawKey))
+	if public.Code != http.StatusOK {
+		t.Fatalf("可见图片应对 Bearer 请求照常返回字节: status=%d", public.Code)
+	}
+	if got := writes(); got != 0 {
+		t.Fatalf("公开图片不得写 lastUsedAt，实际写入 %d 次", got)
+	}
+
+	// 3) 接受 Bearer 的入口：预检 + handler 各解析一次，使用时间只记录一次。
+	listed := env.do(t, http.MethodGet, "/api/images/tags", nil, "", imgTestBearerAuth(rawKey))
+	if listed.Code != http.StatusOK {
+		t.Fatalf("接受 Bearer 的接口应当可用: status=%d body=%s", listed.Code, listed.Body.String())
+	}
+	if got := writes(); got != 1 {
+		t.Fatalf("接受 Bearer 的请求应只写一次 lastUsedAt，实际 %d 次", got)
+	}
+
+	// 4) 纯 Cookie 请求不写 Key 使用时间。
+	byCookie := env.do(t, http.MethodGet, "/api/images/tags", nil, "", auth)
+	if byCookie.Code != http.StatusOK {
+		t.Fatalf("Cookie 会话应可读取图库: status=%d body=%s", byCookie.Code, byCookie.Body.String())
+	}
+	if got := writes(); got != 1 {
+		t.Fatalf("Cookie 请求不得写 lastUsedAt，实际累计 %d 次", got)
+	}
+
+	var lastUsed sql.NullString
+	if err := env.app.db.QueryRow(`SELECT lastUsedAt FROM "ApiKey" WHERE userId = ?`, userID).Scan(&lastUsed); err != nil {
+		t.Fatalf("读取 lastUsedAt 失败: %v", err)
+	}
+	if !lastUsed.Valid || lastUsed.String == "" {
+		t.Fatalf("接受 Bearer 之后应记录 lastUsedAt")
+	}
+}

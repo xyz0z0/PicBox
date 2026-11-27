@@ -154,6 +154,31 @@ func TestForgotPasswordRequiresConfiguredMail(t *testing.T) {
 	}
 }
 
+func TestForgotPasswordRejectsFullQueue(t *testing.T) {
+	// 不走 New()：邮件 worker 会并发读取 mailJobs，测试里替换这条通道会和 worker 抢字段。
+	// 这里直接准备一条已满、且没有消费者的队列，只验证入队失败时的 HTTP 语义。
+	app := &App{
+		cfg: Config{
+			BaseURL: "https://pic.example.com",
+			SMTP:    SMTPConfig{Host: "smtp.example.com", Port: 587, From: "noreply@example.com", RequireTLS: true},
+		},
+		mux:                 http.NewServeMux(),
+		mailJobs:            make(chan mailJob, 1),
+		recoverySendLimiter: newRateLimiter(10, time.Minute, 16),
+		recoveryMailLimiter: newRateLimiter(10, time.Minute, 16),
+	}
+	app.mailJobs <- mailJob{to: "held@example.com", purpose: accountTokenPurposePasswordReset}
+	app.registerAuthRoutes()
+
+	for _, email := range []string{"known@example.com", "missing@example.com"} {
+		response := coreDo(t, app.Handler(), http.MethodPost, "/api/auth/forgot-password",
+			map[string]string{"email": email}, nil)
+		if response.status != http.StatusServiceUnavailable || coreErrorCode(t, response) != "MAIL_BUSY" {
+			t.Fatalf("队列满时 %s 应为 503 MAIL_BUSY: %d %v", email, response.status, response.body)
+		}
+	}
+}
+
 func TestForgotPasswordDeliversTokenForKnownEmailOnly(t *testing.T) {
 	app, capture := coreMailApp(t)
 	coreRegister(t, app, "known@example.com", "secret123")

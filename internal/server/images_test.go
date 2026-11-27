@@ -1974,6 +1974,30 @@ func TestImagesConditionalRequestsAndRange(t *testing.T) {
 		imgTestSetHidden(t, env, auth, imageID, true)
 	})
 
+	t.Run("hidden-owner-gets-bytes", func(t *testing.T) {
+		imgTestSetHidden(t, env, auth, imageID, false)
+
+		owner := env.do(t, http.MethodGet, target, nil, "", auth)
+		if owner.Code != http.StatusOK || !bytes.Equal(owner.Body.Bytes(), data) {
+			t.Fatalf("上传者应读到隐藏图片原字节: status=%d type=%q len=%d", owner.Code, owner.Header().Get("Content-Type"), owner.Body.Len())
+		}
+		if cacheControl := owner.Header().Get("Cache-Control"); cacheControl != "private, no-store" {
+			t.Fatalf("上传者读取隐藏图片 Cache-Control = %q，期望 private, no-store", cacheControl)
+		}
+
+		// 本人的条件请求也不能 304：响应是 private, no-store，必须每次带回字节。
+		conditional := httptest.NewRequest(http.MethodGet, target, nil)
+		conditional.Header.Set("If-None-Match", owner.Header().Get("ETag"))
+		conditional.AddCookie(cookie)
+		ownerConditional := httptest.NewRecorder()
+		env.handler.ServeHTTP(ownerConditional, conditional)
+		if ownerConditional.Code != http.StatusOK || !bytes.Equal(ownerConditional.Body.Bytes(), data) {
+			t.Fatalf("上传者条件请求应返回 200 原字节: status=%d len=%d", ownerConditional.Code, ownerConditional.Body.Len())
+		}
+
+		imgTestSetHidden(t, env, auth, imageID, true)
+	})
+
 	t.Run("trashed-never-304-for-owner", func(t *testing.T) {
 		first := env.do(t, http.MethodGet, target, nil, "", auth)
 		etag := first.Header().Get("ETag")
@@ -2025,6 +2049,194 @@ func TestImagesConditionalRequestsAndRange(t *testing.T) {
 		}
 		if cacheControl := headOwner.Header().Get("Cache-Control"); cacheControl != "private, no-store" {
 			t.Fatalf("回收站 HEAD Cache-Control = %q，期望 private, no-store", cacheControl)
+		}
+	})
+}
+
+// TestImagesHiddenByteContract pins the hidden-image byte endpoint contract:
+// only the uploader's own session cookie gets the real bytes; the uploader's API
+// key, another logged-in user and anonymous callers all get the fixed SVG
+// placeholder. Private responses (owner GET/HEAD/thumb/Range) are
+// "private, no-store" and never answer 304, even with a matching validator.
+// Admin hide keeps the same isVisible semantics as an uploader hide (the owner
+// keeps the bytes), while admin removal (deletedAt + deletedByAdmin) is a 404
+// for everyone, exactly like the meta endpoint and the detail page.
+func TestImagesHiddenByteContract(t *testing.T) {
+	env := imgTestNewApp(t, Config{})
+	adminCookie := env.registerAdmin(t, "hidden-admin@example.com", "password123")
+	ownerID, ownerCookie := env.addUser(t, "hidden-owner@example.com")
+	_, otherCookie := env.addUser(t, "hidden-other@example.com")
+	ownerAuth := imgTestCookieAuth(ownerCookie)
+	otherAuth := imgTestCookieAuth(otherCookie)
+	keyAuth := imgTestBearerAuth(env.addAPIKey(t, ownerID))
+
+	data := imgTestPNG(t, 64, 48)
+	uploaded, body := env.imgTestUploadBytes(t, ownerAuth, "hidden-contract.png", data, []string{"contract"})
+	if uploaded.Code != http.StatusOK {
+		t.Fatalf("上传失败: status=%d body=%s", uploaded.Code, uploaded.Body.String())
+	}
+	imageID := imgTestMustImageID(t, body)
+	target := "/api/images/" + imageID
+	original := target + "?variant=original"
+	thumb := target + "?variant=thumb"
+
+	imgTestSetHidden(t, env, ownerAuth, imageID, false)
+
+	expectPlaceholder := func(t *testing.T, recorder *httptest.ResponseRecorder, label string) {
+		t.Helper()
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s status=%d，期望 200 占位图: %s", label, recorder.Code, recorder.Body.String())
+		}
+		if contentType := recorder.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "image/svg+xml") {
+			t.Fatalf("%s Content-Type=%q，期望 SVG 占位", label, contentType)
+		}
+		if cacheControl := recorder.Header().Get("Cache-Control"); cacheControl != "no-store" {
+			t.Fatalf("%s Cache-Control=%q，期望 no-store", label, cacheControl)
+		}
+		if etag := recorder.Header().Get("ETag"); etag != "" {
+			t.Fatalf("%s 占位图不应带 ETag，实际 %q", label, etag)
+		}
+	}
+	expectOwnerBytes := func(t *testing.T, recorder *httptest.ResponseRecorder, label string, want []byte) {
+		t.Helper()
+		if recorder.Code != http.StatusOK || !bytes.Equal(recorder.Body.Bytes(), want) {
+			t.Fatalf("%s 应返回原字节: status=%d len=%d", label, recorder.Code, recorder.Body.Len())
+		}
+		if cacheControl := recorder.Header().Get("Cache-Control"); cacheControl != "private, no-store" {
+			t.Fatalf("%s Cache-Control=%q，期望 private, no-store", label, cacheControl)
+		}
+		if etag := recorder.Header().Get("ETag"); etag == "" {
+			t.Fatalf("%s 缺少 ETag", label)
+		}
+	}
+
+	t.Run("uploader-head", func(t *testing.T) {
+		head := env.do(t, http.MethodHead, original, nil, "", ownerAuth)
+		if head.Code != http.StatusOK || head.Body.Len() != 0 {
+			t.Fatalf("上传者 HEAD status=%d len=%d，期望 200 且无 body", head.Code, head.Body.Len())
+		}
+		if got := head.Header().Get("Content-Length"); got != fmt.Sprintf("%d", len(data)) {
+			t.Fatalf("HEAD Content-Length=%q，期望 %d", got, len(data))
+		}
+		if got := head.Header().Get("Content-Type"); got != "image/png" {
+			t.Fatalf("HEAD Content-Type=%q，期望 image/png", got)
+		}
+		if got := head.Header().Get("Cache-Control"); got != "private, no-store" {
+			t.Fatalf("HEAD Cache-Control=%q，期望 private, no-store", got)
+		}
+		etag := head.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("HEAD 缺少 ETag")
+		}
+
+		// The owner's conditional HEAD must be revalidated with the bytes, not a 304.
+		request := httptest.NewRequest(http.MethodHead, original, nil)
+		request.AddCookie(ownerCookie)
+		request.Header.Set("If-None-Match", etag)
+		conditional := httptest.NewRecorder()
+		env.handler.ServeHTTP(conditional, request)
+		if conditional.Code != http.StatusOK {
+			t.Fatalf("上传者条件 HEAD status=%d，期望 200（私有响应不得 304）", conditional.Code)
+		}
+		if conditional.Body.Len() != 0 {
+			t.Fatalf("条件 HEAD 不应有 body")
+		}
+		if got := conditional.Header().Get("Cache-Control"); got != "private, no-store" {
+			t.Fatalf("条件 HEAD Cache-Control=%q，期望 private, no-store", got)
+		}
+	})
+
+	t.Run("other-credentials-get-placeholder", func(t *testing.T) {
+		for name, auth := range map[string]imgTestAuth{
+			"owner-api-key": keyAuth,
+			"other-cookie":  otherAuth,
+			"anonymous":     {},
+		} {
+			t.Run(name, func(t *testing.T) {
+				expectPlaceholder(t, env.do(t, http.MethodGet, original, nil, "", auth), name+" GET")
+				head := env.do(t, http.MethodHead, original, nil, "", auth)
+				if head.Code != http.StatusOK || head.Body.Len() != 0 {
+					t.Fatalf("%s HEAD status=%d len=%d，期望 200 且无 body", name, head.Code, head.Body.Len())
+				}
+				expectPlaceholder(t, head, name+" HEAD")
+			})
+		}
+	})
+
+	t.Run("uploader-thumb-and-range", func(t *testing.T) {
+		thumbGet := env.do(t, http.MethodGet, thumb, nil, "", ownerAuth)
+		if thumbGet.Code != http.StatusOK || thumbGet.Body.Len() == 0 {
+			t.Fatalf("上传者缩略图 status=%d len=%d，期望 200 且非空", thumbGet.Code, thumbGet.Body.Len())
+		}
+		if got := thumbGet.Header().Get("Content-Type"); got != "image/webp" {
+			t.Fatalf("缩略图 Content-Type=%q，期望 image/webp", got)
+		}
+		if got := thumbGet.Header().Get("Cache-Control"); got != "private, no-store" {
+			t.Fatalf("缩略图 Cache-Control=%q，期望 private, no-store", got)
+		}
+		if etag := thumbGet.Header().Get("ETag"); !strings.Contains(etag, "-thumb") {
+			t.Fatalf("缩略图 ETag=%q，期望包含 -thumb", etag)
+		}
+		expectPlaceholder(t, env.do(t, http.MethodGet, thumb, nil, "", keyAuth), "上传者 API Key 缩略图")
+
+		// A valid Range on owner-only bytes keeps the private cache policy.
+		request := httptest.NewRequest(http.MethodGet, original, nil)
+		request.AddCookie(ownerCookie)
+		request.Header.Set("Range", "bytes=0-9")
+		partial := httptest.NewRecorder()
+		env.handler.ServeHTTP(partial, request)
+		if partial.Code != http.StatusPartialContent {
+			t.Fatalf("Range status=%d，期望 206", partial.Code)
+		}
+		if !bytes.Equal(partial.Body.Bytes(), data[:10]) {
+			t.Fatalf("Range 字节不匹配")
+		}
+		if got := partial.Header().Get("Content-Range"); got != fmt.Sprintf("bytes 0-9/%d", len(data)) {
+			t.Fatalf("Content-Range=%q", got)
+		}
+		if got := partial.Header().Get("Cache-Control"); got != "private, no-store" {
+			t.Fatalf("Range Cache-Control=%q，期望 private, no-store", got)
+		}
+		if etag := partial.Header().Get("ETag"); etag == "" {
+			t.Fatalf("Range 响应缺少 ETag")
+		}
+	})
+
+	t.Run("admin-hide-and-remove", func(t *testing.T) {
+		imgTestSetHidden(t, env, ownerAuth, imageID, true)
+		hide := env.do(t, http.MethodPatch, "/api/admin/images/"+imageID,
+			bytes.NewReader([]byte(`{"operation":"hide"}`)), "application/json", imgTestCookieAuth(adminCookie))
+		if hide.Code != http.StatusOK {
+			t.Fatalf("管理员隐藏 status=%d body=%s", hide.Code, hide.Body.String())
+		}
+		expectOwnerBytes(t, env.do(t, http.MethodGet, original, nil, "", ownerAuth), "管理员隐藏后上传者 GET", data)
+		expectPlaceholder(t, env.do(t, http.MethodGet, original, nil, "", otherAuth), "管理员隐藏后其他 Cookie")
+		expectPlaceholder(t, env.do(t, http.MethodGet, original, nil, "", keyAuth), "管理员隐藏后上传者 API Key")
+		if metaOwner := env.do(t, http.MethodGet, target+"/meta", nil, "", ownerAuth); metaOwner.Code != http.StatusOK {
+			t.Fatalf("管理员隐藏后上传者 meta status=%d，期望 200", metaOwner.Code)
+		}
+		if metaOther := env.do(t, http.MethodGet, target+"/meta", nil, "", otherAuth); metaOther.Code != http.StatusNotFound {
+			t.Fatalf("管理员隐藏后其他用户 meta status=%d，期望 404", metaOther.Code)
+		}
+
+		remove := env.do(t, http.MethodDelete, "/api/admin/images/"+imageID, nil, "", imgTestCookieAuth(adminCookie))
+		if remove.Code != http.StatusOK {
+			t.Fatalf("管理员移除 status=%d body=%s", remove.Code, remove.Body.String())
+		}
+		for variant, path := range map[string]string{"original": original, "thumb": thumb} {
+			for name, auth := range map[string]imgTestAuth{
+				"owner-cookie":  ownerAuth,
+				"other-cookie":  otherAuth,
+				"owner-api-key": keyAuth,
+				"anonymous":     {},
+			} {
+				if got := env.do(t, http.MethodGet, path, nil, "", auth); got.Code != http.StatusNotFound {
+					t.Fatalf("管理员移除后 %s %s status=%d，期望 404", variant, name, got.Code)
+				}
+			}
+		}
+		if metaRemoved := env.do(t, http.MethodGet, target+"/meta", nil, "", ownerAuth); metaRemoved.Code != http.StatusNotFound {
+			t.Fatalf("管理员移除后 meta status=%d，期望 404", metaRemoved.Code)
 		}
 	})
 }

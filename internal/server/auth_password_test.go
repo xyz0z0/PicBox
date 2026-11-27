@@ -492,3 +492,86 @@ func TestPasswordChangeConcurrentHasSingleWinner(t *testing.T) {
 		}
 	}
 }
+
+// TestPasswordChangeRejectsSamePassword 固定历史入口 POST /api/auth/password 的同密码语义：
+// 当前密码验证通过之后、任何数据库写入之前以 400 SAME_PASSWORD 拒绝（与
+// /api/auth/change-password 同一规则），强制改密因此不能被“原样填回临时密码”满足。
+// 拒绝时密码、sessionVersion、mustChangePassword 与 API Key 全部保持不变，门禁仍然拦业务接口；
+// 换成不同新密码的合法改密保持既有清理语义（清标记、清 Cookie、撤销全部 Key）。
+func TestPasswordChangeRejectsSamePassword(t *testing.T) {
+	app := coreTestApp(t, Config{})
+	_, cookie := coreRegister(t, app, "same@example.com", "secret123")
+	rawKey := passwordCreateAPIKey(t, app, cookie, "ci")
+	if _, err := app.db.Exec(`UPDATE "User" SET mustChangePassword = 1 WHERE email = ?`, "same@example.com"); err != nil {
+		t.Fatalf("设置 mustChangePassword 失败: %v", err)
+	}
+	before := passwordLoadState(t, app, "same@example.com")
+
+	rejected := passwordChange(t, app, cookie,
+		map[string]string{"currentPassword": "secret123", "newPassword": "secret123"}, nil)
+	if rejected.status != http.StatusBadRequest || coreErrorCode(t, rejected) != "SAME_PASSWORD" {
+		t.Fatalf("相同新密码必须 400 SAME_PASSWORD: %d %v", rejected.status, rejected.body)
+	}
+	if rejected.body["ok"] != false {
+		t.Fatalf("拒绝响应必须 ok=false: %v", rejected.body)
+	}
+	if len(rejected.cookies) != 0 {
+		t.Fatalf("被拒绝的改密不得改写 Cookie: %v", rejected.cookies)
+	}
+
+	after := passwordLoadState(t, app, "same@example.com")
+	if after != before {
+		t.Fatalf("拒绝同密码不得有任何数据库副作用: before=%+v after=%+v", before, after)
+	}
+	if after.mustChangePwd != 1 {
+		t.Fatalf("拒绝后必须仍然待改密: %d", after.mustChangePwd)
+	}
+	if after.activeKeys != 1 {
+		t.Fatalf("拒绝后 API Key 必须仍然有效: %d", after.activeKeys)
+	}
+	// 待改密状态没有被解除：业务门禁仍然 403，/api/auth/me（豁免）仍然 200。
+	if gate := coreDo(t, app.Handler(), http.MethodGet, "/api/images", nil, coreCookieHeader(cookie)); gate.status != http.StatusForbidden ||
+		coreErrorCode(t, gate) != "PASSWORD_CHANGE_REQUIRED" {
+		t.Fatalf("拒绝同密码后业务门禁必须仍然生效: %d %v", gate.status, gate.body)
+	}
+	if me := coreDo(t, app.Handler(), http.MethodGet, "/api/auth/me", nil, coreCookieHeader(cookie)); me.status != http.StatusOK {
+		t.Fatalf("拒绝后原 Cookie 应继续有效: %d %v", me.status, me.body)
+	}
+	if keyResp := coreDo(t, passwordKeyAuthHandler(app), http.MethodGet, "/api/images", nil,
+		map[string]string{"Authorization": "Bearer " + rawKey}); keyResp.status != http.StatusOK {
+		t.Fatalf("拒绝后原 API Key 应继续有效: %d %v", keyResp.status, keyResp.body)
+	}
+
+	// 顺序契约：先验证当前密码。错误的当前密码即使与“新密码”相同也只得到 INVALID_CREDENTIALS，
+	// 不会因为同密码分支而提前泄露判定。
+	ordered := passwordChange(t, app, cookie,
+		map[string]string{"currentPassword": "not-the-password", "newPassword": "not-the-password"}, nil)
+	if ordered.status != http.StatusBadRequest || coreErrorCode(t, ordered) != "INVALID_CREDENTIALS" {
+		t.Fatalf("错误当前密码必须 400 INVALID_CREDENTIALS: %d %v", ordered.status, ordered.body)
+	}
+	if state := passwordLoadState(t, app, "same@example.com"); state != before {
+		t.Fatalf("错误当前密码不得有任何副作用: before=%+v after=%+v", before, state)
+	}
+
+	// 合法改密（换成不同的临时密码）保持既有语义：清标记、清 Cookie、撤销全部 API Key。
+	legit := passwordChange(t, app, cookie,
+		map[string]string{"currentPassword": "secret123", "newPassword": "brand-new-secret"}, nil)
+	if legit.status != http.StatusOK || legit.body["ok"] != true {
+		t.Fatalf("换新密码应当成功: %d %v", legit.status, legit.body)
+	}
+	passwordClearCookie(t, app, legit)
+	finalState := passwordLoadState(t, app, "same@example.com")
+	if finalState.mustChangePwd != 0 {
+		t.Fatalf("合法改密后必须清 mustChangePassword: %d", finalState.mustChangePwd)
+	}
+	if finalState.activeKeys != 0 {
+		t.Fatalf("合法改密后必须撤销全部 API Key: %d", finalState.activeKeys)
+	}
+	if finalState.version != 1 {
+		t.Fatalf("合法改密必须让 sessionVersion 恰好递增一次: %d", finalState.version)
+	}
+	newCookie := passwordLoginCookie(t, app, "same@example.com", "brand-new-secret")
+	if images := coreDo(t, app.Handler(), http.MethodGet, "/api/images", nil, coreCookieHeader(newCookie)); images.status != http.StatusOK {
+		t.Fatalf("合法改密后业务接口必须恢复: %d %v", images.status, images.body)
+	}
+}

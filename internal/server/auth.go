@@ -165,18 +165,93 @@ func (a *App) authenticate(w http.ResponseWriter, r *http.Request, allowAPIKey b
 	return user, true
 }
 
+// authRequestState 保存单次请求的认证解析结果。同一请求的身份由既有“Bearer 优先”规则唯一
+// 决定（有 Bearer 就是 Key 身份，否则是 Cookie 身份），所以只需缓存一份：user/failure、
+// Key 记录标识与“已记录 lastUsedAt”的状态。原始 Key 不在缓存里，只在首次解析时本地持有。
+//
+// 它由改密门禁在确实需要预检时创建并通过 context 传给 handler；不挂全局中间件，
+// 无关请求（非 /api/、无凭据、明确豁免）不产生分配。
+type authRequestState struct {
+	resolved bool
+	bearer   bool
+	user     *User
+	keyID    string
+	failure  *authFailure
+	recorded bool
+}
+
+type authStateContextKey struct{}
+
+func withAuthState(ctx context.Context, state *authRequestState) context.Context {
+	return context.WithValue(ctx, authStateContextKey{}, state)
+}
+
+func authStateFrom(r *http.Request) *authRequestState {
+	state, _ := r.Context().Value(authStateContextKey{}).(*authRequestState)
+	return state
+}
+
+// apiKeyUsageMode 区分“接受 Bearer 的认证入口”和只做判定的门禁预检。
+type apiKeyUsageMode bool
+
+const (
+	apiKeyUsageRecord apiKeyUsageMode = true
+	apiKeyUsageSkip   apiKeyUsageMode = false
+)
+
+// resolveUser 是认证的唯一解析入口：优先 Bearer API Key，其次 Cookie 会话。
+// 同一请求的解析结果复用（门禁预检写下的 state）；接受 Bearer 成功后
+// 在这里记录 lastUsedAt，每请求最多一次。
 func (a *App) resolveUser(r *http.Request, allowAPIKey bool) (*User, *authFailure) {
-	if rawKey, ok := bearerToken(r); ok {
-		if !allowAPIKey {
-			return nil, &authFailure{http.StatusUnauthorized, "UNAUTHORIZED", "此接口仅接受登录 Cookie，不接受 API Key"}
-		}
-		user, status, code, message := a.authenticateAPIKey(r.Context(), rawKey)
-		if user == nil {
-			return nil, &authFailure{status, code, message}
-		}
-		return user, nil
+	return a.resolveUserState(r, authStateFrom(r), allowAPIKey, apiKeyUsageRecord)
+}
+
+// resolveUserForGate 供 enforcePasswordChange 预检使用：判定与 resolveUser 完全一致，
+// 但不写 lastUsedAt（预检会跑在公开图片、拒绝 Bearer 的路由上，那里不该产生写），
+// 结果写进调用方提供的 state 供 handler 复用，避免重复查库。
+func (a *App) resolveUserForGate(r *http.Request, state *authRequestState) (*User, *authFailure) {
+	return a.resolveUserState(r, state, true, apiKeyUsageSkip)
+}
+
+func (a *App) resolveUserState(r *http.Request, state *authRequestState, allowAPIKey bool, usage apiKeyUsageMode) (*User, *authFailure) {
+	rawKey, hasBearer := bearerToken(r)
+	if hasBearer && !allowAPIKey {
+		// Cookie-only 入口先看 Bearer 并直接拒绝，不需要也不应该用 Key 身份继续。
+		return nil, &authFailure{http.StatusUnauthorized, "UNAUTHORIZED", "此接口仅接受登录 Cookie，不接受 API Key"}
 	}
 
+	if state != nil && state.resolved {
+		if usage == apiKeyUsageRecord && state.bearer {
+			a.recordAPIKeyUsage(r, state, state.keyID)
+		}
+		return state.user, state.failure
+	}
+
+	var (
+		user    *User
+		keyID   string
+		failure *authFailure
+	)
+	if hasBearer {
+		user, keyID, failure = a.lookupAPIKey(r.Context(), rawKey)
+	} else {
+		user, failure = a.lookupCookieSession(r)
+	}
+	if state != nil {
+		state.resolved = true
+		state.bearer = hasBearer
+		state.user = user
+		state.keyID = keyID
+		state.failure = failure
+	}
+	if usage == apiKeyUsageRecord && hasBearer && failure == nil {
+		a.recordAPIKeyUsage(r, state, keyID)
+	}
+	return user, failure
+}
+
+// lookupCookieSession 读取并校验 Cookie 会话（每次调用都查库，复用由调用方负责）。
+func (a *App) lookupCookieSession(r *http.Request) (*User, *authFailure) {
 	cookie, err := r.Cookie(a.cfg.AuthCookieName)
 	if err != nil || cookie.Value == "" {
 		return nil, &authFailure{http.StatusUnauthorized, "UNAUTHORIZED", "未登录或登录已过期"}
@@ -217,29 +292,42 @@ func bearerToken(r *http.Request) (string, bool) {
 	return strings.TrimSpace(header[len(prefix):]), true
 }
 
-func (a *App) authenticateAPIKey(ctx context.Context, rawKey string) (*User, int, string, string) {
+// lookupAPIKey 校验 Key 并返回账号与 Key 记录标识。lastUsedAt 不在这里写：
+// 这里也会被门禁预检调用，写操作只在接受 Bearer 的入口由 recordAPIKeyUsage 补记。
+func (a *App) lookupAPIKey(ctx context.Context, rawKey string) (*User, string, *authFailure) {
 	if rawKey == "" || len(rawKey) > maxBearerBytes {
-		return nil, http.StatusUnauthorized, "INVALID_API_KEY", "API Key 无效或已撤销"
+		return nil, "", &authFailure{http.StatusUnauthorized, "INVALID_API_KEY", "API Key 无效或已撤销"}
 	}
 
 	record, keyID, err := a.loadUserByAPIKey(ctx, hashAPIKey(rawKey))
 	switch {
 	case errors.Is(err, errNoUser):
-		return nil, http.StatusUnauthorized, "INVALID_API_KEY", "API Key 无效或已撤销"
+		return nil, "", &authFailure{http.StatusUnauthorized, "INVALID_API_KEY", "API Key 无效或已撤销"}
 	case err != nil:
-		return nil, http.StatusInternalServerError, "INTERNAL_ERROR", "读取 API Key 失败"
+		return nil, "", &authFailure{http.StatusInternalServerError, "INTERNAL_ERROR", "读取 API Key 失败"}
 	}
 
 	if record.disabled {
-		return nil, http.StatusForbidden, "ACCOUNT_DISABLED", "账号已被禁用"
+		return nil, "", &authFailure{http.StatusForbidden, "ACCOUNT_DISABLED", "账号已被禁用"}
 	}
+	return &record.user, keyID, nil
+}
 
-	// lastUsedAt 只是审计信息，写入失败不影响本次认证。
-	_, _ = a.db.ExecContext(ctx,
+// recordAPIKeyUsage 记录一次 API Key 使用时间：只在真正接受 Bearer 的认证成功后写，
+// 同一请求多次解析（预检 + handler）只写一次，写失败不影响本次请求。
+func (a *App) recordAPIKeyUsage(r *http.Request, state *authRequestState, keyID string) {
+	if keyID == "" {
+		return
+	}
+	if state != nil {
+		if state.recorded {
+			return
+		}
+		state.recorded = true
+	}
+	_, _ = a.db.ExecContext(r.Context(),
 		`UPDATE "ApiKey" SET lastUsedAt = ? WHERE id = ?`,
 		time.Now().UTC().Format(time.RFC3339), keyID)
-
-	return &record.user, 0, "", ""
 }
 
 func hashAPIKey(raw string) string {

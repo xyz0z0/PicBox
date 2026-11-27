@@ -128,16 +128,24 @@ createdAt TEXT、UNIQUE(userId,purpose)。
 - POST `/api/auth/change-password` `{oldPassword,newPassword}`：仅 Cookie。成功后清
   `mustChangePassword`、`sessionVersion+1`、重签当前 Cookie（当前会话保持）、**保留 API Key**；
   其他旧 JWT 401。错误码 `INVALID_PASSWORD` / `SAME_PASSWORD` / `INVALID_CREDENTIALS`。
-- POST `/api/auth/forgot-password` `{email}`：恒 200（不泄露账号存在性），非法邮箱 400、
-  限流 429、未配置邮件 503 `MAIL_UNAVAILABLE`。
+- POST `/api/auth/forgot-password` `{email}`：邮箱格式合法且邮件可发送时恒 200（不泄露账号存在性），
+  非法邮箱 400、限流 429、未配置邮件 503 `MAIL_UNAVAILABLE`、发送队列已满 503 `MAIL_BUSY`。
+  `mustChangePassword=true` 时，受限业务请求返回 403 `PASSWORD_CHANGE_REQUIRED`。豁免包括
+  `/api/auth/me`、`/api/config`、`/api/health` 的 `GET`/`HEAD`，登录、注册、退出、两个改密入口、
+  找回和重置密码；这些入口继续按原有规则校验输入、限流和凭据。`/api/admin/*` 由原有管理员守卫
+  处理（非管理员 403 `FORBIDDEN`、API Key 401，未知路径/方法保持原有 404），不叠加改密门禁。
 - POST `/api/auth/reset-password` `{token,password}`：64 hex + purpose/过期/邮箱/sessionVersion/未禁用校验；
   成功删令牌、改密、`sessionVersion+1`、撤销全部 API Key、清 Cookie。
 - POST `/api/auth/change-email` `{email,password}`、POST `/api/auth/change-email/confirm` `{token}`：
-  一次性令牌发到新邮箱，确认后改邮箱 + `sessionVersion+1` + 清 Cookie（不撤销 API Key）。
+  一次性令牌发到新邮箱，确认后改邮箱 + `sessionVersion+1` + 清 Cookie（**不撤销 API Key**；
+  管理员 `set_email` 是另一条路径，会撤销该账号全部 API Key）。
 - POST `/api/auth/password` `{currentPassword,newPassword}`：**历史内部入口**，语义为改密后撤销全部
-  API Key 并退出登录；界面不调用，保留仅为兼容早期脚本。
+  API Key 并退出登录；界面不调用，保留仅为兼容早期脚本。新旧密码相同时返回 400 `SAME_PASSWORD`，
+  且不改动密码、`sessionVersion`、Cookie 或 API Key。
 - API Key：GET `/api/apikeys`、POST `/api/apikeys` `{name}`（返回一次 `rawKey`）、
-  DELETE `/api/apikeys/{id}`。
+  DELETE `/api/apikeys/{id}`。创建 Key 时原子校验认证时的 `sessionVersion` 与当前账号状态。
+  若会话版本已经变化，或账号在写入时已被禁用，返回 401 `UNAUTHORIZED`。
+  接受 Bearer 认证的请求最多记录一次 `lastUsedAt`。
 
 图片：
 
@@ -152,7 +160,8 @@ createdAt TEXT、UNIQUE(userId,purpose)。
 - GET `/api/images/tags` → `{ok:true,tags}`（本人未删除图片的标签并集）。
 - GET `/api/images/usage` → `{ok:true,usedBytes,quotaBytes}`；用量含回收站与管理员下架。
 - GET/HEAD `/api/images/{id}?variant=original|thumb`：原图字节保留、支持 Range/ETag/304；
-  隐藏图片返回固定 SVG 占位；软删除后仅上传者 Cookie 可读，API Key 不行。
+  隐藏图片对非上传者返回固定 SVG 占位，上传者本人 Cookie 返回原字节且 `Cache-Control: private, no-store`（API Key 仍是占位）；
+  软删除后仅上传者 Cookie 可读，API Key 不行。
 - GET `/api/images/{id}/meta`：详情页元数据（id/originalName/originalMimeType/size/width/height/
   createdAt/tags/isVisible/url/pageUrl/thumbUrl）。不存在、软删除、管理员下架一律 404；
   隐藏图片只有上传者本人 Cookie 可读。
@@ -183,7 +192,8 @@ createdAt TEXT、UNIQUE(userId,purpose)。
 
 - GET `/api/admin/stats`
 - GET/POST `/api/admin/users`、PATCH `/api/admin/users/{id}`
-  （operation: `disable`/`enable`/`reset_password`/`reset_export_cooldown`/`set_quota`/`set_email`）
+  （operation: `disable`/`enable`/`reset_password`/`reset_export_cooldown`/`set_quota`/`set_email`）。
+  `set_email` 在邮箱实际变化时递增 `sessionVersion`、撤销该用户全部 API Key，并删除其账号令牌。
 - GET/POST `/api/admin/activation-codes`、PATCH `/api/admin/activation-codes/{id}`（`revoke`）
 - GET `/api/admin/images`、PATCH `/api/admin/images/{id}`（`hide`/`show`）、
   DELETE `/api/admin/images/{id}`
