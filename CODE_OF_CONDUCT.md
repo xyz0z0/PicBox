@@ -34,7 +34,7 @@
 
 ## 违规报告与执行
 
-如遇到辱骂、骚扰或其他不可接受的行为，请通过仓库的 [GitHub Issues](https://github.com/xyz0z0/PicBox/issues) 联系项目维护者；若涉及安全漏洞，请勿公开提交 Issue，而是通过 [GitHub Security Advisories](https://github.com/xyz0z0/PicBox/security/advisories/new) 私密报告。
+如遇到辱骂、骚扰或其他不可接受的行为，请通过仓库的 [GitHub Issues](https://github.com/HeyBigBob/PicBox/issues) 联系项目维护者；若涉及安全漏洞，请勿公开提交 Issue，而是通过 [GitHub Security Advisories](https://github.com/HeyBigBob/PicBox/security/advisories/new) 私密报告。
 
 所有投诉都将得到及时、公正且保密的审查与处理。项目维护者有义务尊重报告者的隐私与安全。
 

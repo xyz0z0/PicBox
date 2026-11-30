@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         感谢提交 Bug 报告！提交前请先搜索是否已有相同 Issue。
-        **安全漏洞请勿在此提交**，请前往 [Security Advisories](https://github.com/xyz0z0/PicBox/security/advisories/new) 私密报告。
+        **安全漏洞请勿在此提交**，请前往 [Security Advisories](https://github.com/HeyBigBob/PicBox/security/advisories/new) 私密报告。
 
   - type: textarea
     id: description

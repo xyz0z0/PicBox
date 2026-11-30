@@ -10,7 +10,7 @@
 #   - 升级模式只原子替换二进制，不覆盖 /var/lib/picbox 与 /etc/picbox.env。
 set -euo pipefail
 
-readonly REPO="xyz0z0/PicBox"
+readonly REPO="HeyBigBob/PicBox"
 readonly RELEASE_BASE="https://github.com/${REPO}/releases/download"
 readonly LATEST_API="https://api.github.com/repos/${REPO}/releases/latest"
 
@@ -40,9 +40,9 @@ usage() {
   -h, --help           显示本帮助
 
 示例:
-  curl -fsSL https://raw.githubusercontent.com/xyz0z0/PicBox/main/scripts/install.sh | sudo bash
-  curl -fsSL https://raw.githubusercontent.com/xyz0z0/PicBox/main/scripts/install.sh | sudo bash -s -- --version 0.1.0
-  curl -fsSL https://raw.githubusercontent.com/xyz0z0/PicBox/main/scripts/install.sh | sudo bash -s -- --upgrade
+  curl -fsSL https://raw.githubusercontent.com/HeyBigBob/PicBox/main/scripts/install.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/HeyBigBob/PicBox/main/scripts/install.sh | sudo bash -s -- --version 0.1.0
+  curl -fsSL https://raw.githubusercontent.com/HeyBigBob/PicBox/main/scripts/install.sh | sudo bash -s -- --upgrade
 EOF
 }
 

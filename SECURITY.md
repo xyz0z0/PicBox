@@ -7,7 +7,7 @@ PicBox 是自托管的图片服务，直接处理账号密码、会话 Cookie、
 ## 报告方式
 
 - 优先使用 GitHub 的私有漏洞报告：
-  <https://github.com/xyz0z0/PicBox/security/advisories/new>
+  <https://github.com/HeyBigBob/PicBox/security/advisories/new>
 - 该通道只在仓库的 **Security → Advisories** 中可见，不会公开暴露细节。
 - 如果无法使用该通道，可以开一个**不含细节**的 Issue 说明「需要私下联系的方式」，维护者会回复。
 

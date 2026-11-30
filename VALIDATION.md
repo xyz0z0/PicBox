@@ -364,7 +364,7 @@ node scripts/test-web-v2.cjs
 
 **未覆盖：** 本次 UI 重构（画廊墙 / 接触印相表视图、圆角与按钮样式）只有 jsdom 与 HTTP/静态壳证据，
 **没有**真实浏览器交互记录；A11 的浏览器证据对应 `2c8cffd` 的前端。没有运行 GitHub Actions、
-没有 push、tag、发布或部署（远端仓库已配置为 `github.com/xyz0z0/PicBox`），也没有重跑
+没有 push、tag、发布或部署（当时已配置 GitHub 远端），也没有重跑
 Docker 资源测量、真实 SMTP、ARM64 实机或生产部署。
 
 ### A13. 首版版本号与发布准备（2026-11-19，本仓库独立实测）
@@ -398,7 +398,7 @@ Releases 页面为准，本文件不预先记录线上结果。
 
 **发布结果（同日补记，已核对成功）：** `main` 推送（run 44451631725）与 `v0.0.1` tag
 （run 44451633633）的 Go CI 均成功；`publish-release` 创建了
-[`v0.0.1` Release](https://github.com/xyz0z0/PicBox/releases/tag/v0.0.1)，资产为
+当时的 `v0.0.1` Release，资产为
 `picbox_0.0.1_linux_amd64.tar.gz`（5,572,009 字节）、`picbox_0.0.1_linux_arm64.tar.gz`
 （5,087,231 字节）与 `SHA256SUMS`（196 字节）。未在真实 VPS 安装验收这些包。
 
@@ -443,5 +443,5 @@ Releases 页面为准，本文件不预先记录线上结果。
 - 旧数据兼容：Prisma 数据库、旧 `uploads/`、旧 schema 1 数据均不导入、不兼容，没有就地升级。
 - 许可证：沿用来源 MIT 许可（`LICENSE`，版权人保留原文）；**未**新增本仓库版权人或变更许可证条款。
 - 未部署（只发布二进制包）；发布与 CI 结果见 A13 补记与 Releases 页面。
-  远端仓库为 `github.com/xyz0z0/PicBox`。**验证当时尚未 commit**；随后补的初始提交只做仓库初始化，
+  **验证当时尚未 commit**；随后补的初始提交只做仓库初始化，
   不改变上述验证结果，也不把 `commit=unknown` 的产物变成正式发布。
