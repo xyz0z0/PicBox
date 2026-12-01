@@ -335,6 +335,121 @@ describe("password change success notice", () => {
   });
 });
 
+describe("image tag filters", () => {
+  it("keeps the tag controls and empty result in place while the next filter loads", async () => {
+    setupRoot();
+    const fallback = dashboardHandler({});
+    const empty = { items: [], nextCursor: null, total: 0 };
+    const item = imageItem("id-a", "alpha.png", false);
+    const secondFilter = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/images/tags") return jsonResponse({ tags: ["风景", "旅行"] });
+      if (url.startsWith("/api/images?")) {
+        const tags = new URL(url, "https://picbox.test").searchParams.getAll("tag");
+        if (tags.length === 2) return secondFilter.promise;
+        if (tags.length === 1) return jsonResponse(empty);
+        return jsonResponse({ items: [item], nextCursor: null, total: 1 });
+      }
+      const reply = fallback(url);
+      if (reply === "network") throw new Error("network down");
+      return jsonResponse(reply.body, reply.status);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await render(<DashboardPage />);
+    await waitFor(() => text().includes("alpha.png"), "图片未加载");
+    const filter = container.querySelector<HTMLDetailsElement>("details.image-tag-filter");
+    const choices = filter?.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    const match = filter?.querySelector<HTMLSelectElement>('select[aria-label="标签匹配方式"]');
+    expect(match?.disabled).toBe(true);
+    await click(filter?.querySelector("summary") ?? null);
+    await click(choices?.[0] ?? null);
+    await waitFor(() => text().includes("没有符合条件的图片"), "标签筛选未返回空结果");
+
+    const emptyState = container.querySelector(".image-empty");
+    await click(choices?.[1] ?? null);
+    expect(match?.disabled).toBe(false);
+    expect(filter?.open).toBe(true);
+    expect(choices?.[0].checked).toBe(true);
+    expect(choices?.[1].checked).toBe(true);
+    const twoTagRequest = fetchMock.mock.calls
+      .map(([url]) => new URL(String(url), "https://picbox.test").searchParams)
+      .find((params) => params.getAll("tag").length === 2);
+    expect(twoTagRequest?.getAll("tag").sort()).toEqual(["旅行", "风景"]);
+    expect(twoTagRequest?.get("tagMatch")).toBe("any");
+    expect(container.querySelector(".image-empty")).toBe(emptyState);
+    expect(container.querySelector('[aria-label="正在加载图片列表"]')).toBeNull();
+    expect(text()).toContain("更新中…");
+
+    await act(async () => secondFilter.resolve(jsonResponse(empty)));
+    await click(buttonByText("清空标签", filter ?? container));
+    await waitFor(() => text().includes("alpha.png"), "清空标签后未加载原列表");
+    expect(choices?.[0].checked).toBe(false);
+    expect(choices?.[1].checked).toBe(false);
+  });
+});
+
+describe("image list scope loading", () => {
+  it("waits for the target scope response instead of showing its empty state or stale cards", async () => {
+    setupRoot();
+    const fallback = dashboardHandler({});
+    const empty = { items: [], nextCursor: null, total: 0 };
+    const trashItems = [imageItem("id-trash", "trash.png", true)];
+    const mineItems = [imageItem("id-mine", "alpha.png", false)];
+    const trashRequest = Promise.withResolvers<Response>();
+    const mineRequest = Promise.withResolvers<Response>();
+    let mineCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/images?")) {
+        if (url.includes("trashed=true")) return trashRequest.promise;
+        mineCalls += 1;
+        return mineCalls === 1 ? jsonResponse(empty) : mineRequest.promise;
+      }
+      const reply = fallback(url);
+      if (reply === "network") throw new Error("network down");
+      return jsonResponse(reply.body, reply.status);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await render(<DashboardPage />);
+    await waitFor(() => text().includes("还没有上传图片"), "我的图片空态未显示");
+
+    await click(buttonByText("回收站"));
+    // 目标作用域还没响应：不能借用上一作用域的空结果，把「回收站是空的」提前亮出来。
+    expect(text()).not.toContain("回收站是空的");
+    expect(container.querySelector(".image-empty")).toBeNull();
+    expect(container.querySelector('[aria-label="正在加载图片列表"]')).not.toBeNull();
+
+    await act(async () => {
+      trashRequest.resolve(jsonResponse({ items: trashItems, nextCursor: null, total: 1 }));
+    });
+    await waitFor(() => text().includes("trash.png"), "回收站响应后未显示图片");
+    expect(container.querySelector(".image-empty")).toBeNull();
+    expect(text()).not.toContain("回收站是空的");
+    await click(container.querySelector(".image-select-all input"));
+    await waitFor(() => text().includes("已选择 1 张"), "回收站全选未生效");
+    expect(buttonByText("彻底删除")).toBeTruthy();
+
+    // 旧作用域非空时再切回我的图片：目标响应前旧卡片与回收站操作都不能挂到新作用域上。
+    await click(buttonByText("返回我的图片"));
+    expect(text()).not.toContain("trash.png");
+    expect(container.querySelectorAll(".compact-image-card:not(.image-skeleton)")).toHaveLength(0);
+    expect(text()).not.toContain("彻底删除");
+    expect(text()).not.toContain("已选择");
+    const selectAll = container.querySelector<HTMLInputElement>(".image-select-all input");
+    expect(selectAll?.disabled).toBe(true);
+    expect(text()).toContain("全选已加载（0）");
+    expect(container.querySelector('[aria-label="正在加载图片列表"]')).not.toBeNull();
+
+    await act(async () => {
+      mineRequest.resolve(jsonResponse({ items: mineItems, nextCursor: null, total: 1 }));
+    });
+    await waitFor(() => text().includes("alpha.png"), "返回我的图片后未显示图片");
+    expect(container.querySelector(".image-empty")).toBeNull();
+    expect(container.querySelectorAll(".compact-image-card:not(.image-skeleton)")).toHaveLength(1);
+  });
+});
+
 describe("purge partial results", () => {
   async function openTrashWithTwoImages(onBatch: (body: Record<string, unknown>) => Reply) {
     setupRoot();
@@ -345,7 +460,7 @@ describe("purge partial results", () => {
 
     await render(<DashboardPage />);
     await waitFor(() => text().includes("我的图片"), "工作台未加载");
-    await click(buttonByText("🗑 回收站"));
+    await click(buttonByText("回收站"));
     await waitFor(
       () => container.querySelectorAll(".compact-image-card").length === 2,
       "回收站未加载两张图片",

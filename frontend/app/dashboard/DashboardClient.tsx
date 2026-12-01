@@ -350,6 +350,9 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  // 已拿到响应的列表作用域：空态只对「已经有响应的当前作用域」成立，
+  // 切换到另一个作用域时必须等它自己的响应，不能沿用上一个作用域的结果。
+  const [loadedScope, setLoadedScope] = useState<"mine" | "trash" | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [usage, setUsage] = useState<{ usedBytes: number; quotaBytes: number } | null>(null);
@@ -373,6 +376,12 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
   // 运行时上限优先（Go /api/config）；未提供时沿用 Next 的构建期变量。
   const uploadMaxBytes = configuredUploadMaxBytes ?? getClientUploadMaxBytes();
   const uploadMaxLabel = formatUploadMaxLabel(uploadMaxBytes);
+  // 列表作用域：我的图片与回收站。同一作用域内追加标签/筛选只需保留已有结果，
+  // 不重新露出初次骨架；跨作用域则必须等目标作用域的响应。
+  const listScope: "mine" | "trash" = trashed ? "trash" : "mine";
+  // 目标作用域已有响应后，才展示它的结果、总数、分页与选择入口；否则切换过程中的
+  // 旧作用域卡片会被当成新作用域的可操作项（例如回收站里的“彻底删除”）。
+  const scopeReady = loadedScope === listScope;
 
   const changeViewMode = (mode: "wall" | "sheet") => {
     setViewMode(mode);
@@ -468,6 +477,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
         setItems(data.items);
         setNextCursor(data.nextCursor);
         setTotal(data.total);
+        setLoadedScope(listScope);
       })
       .catch((error: Error) => {
         // 保留上一批结果，不清空网格；失败单独用 loadError 呈现，避免和“没有图片”同时出现。
@@ -516,6 +526,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
       setItems(data.items);
       setNextCursor(data.nextCursor);
       setTotal(data.total);
+      setLoadedScope(listScope);
       setLoadError(null);
       await reloadTags();
       await reloadUsage();
@@ -684,13 +695,13 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
     return copy(image.url, "链接已复制", image.id);
   }
 
-  const allLoadedSelected = items.length > 0 && items.every((image) => selected.has(image.id));
+  const allLoadedSelected = scopeReady && items.length > 0 && items.every((image) => selected.has(image.id));
   const singleSelected = selected.size === 1 ? items.find((image) => selected.has(image.id)) : undefined;
   const hasActiveFilter =
     query.length > 0 || tagFilter.length > 0 || (!trashed && visibility !== "all");
   // 「导出全部」不受筛选影响，筛选后为空时仍可能有可导出的图片；
   // 只有在没有筛选且确实一张都没有时才禁用。
-  const canExportAll = !loading && (total > 0 || hasActiveFilter);
+  const canExportAll = !loading && scopeReady && (total > 0 || hasActiveFilter);
 
   function clearFilters() {
     setQueryInput("");
@@ -705,13 +716,9 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
     setQuery("");
   }
 
-  function removeTagFilter(tag: string) {
-    setTagFilter((current) => current.filter((entry) => entry !== tag));
-  }
-
   return (
     <div
-      className={`image-manager${dragging ? " is-dragging" : ""}${selected.size > 0 ? " has-selection" : ""}`}
+      className={`image-manager${dragging ? " is-dragging" : ""}`}
       aria-busy={loading}
       onDragOver={(e) => { if (!trashed && e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
       onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
@@ -744,7 +751,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
           }}
         />
       )}
-      {lightboxId && (
+      {scopeReady && lightboxId && (
         <ImageLightbox
           items={items}
           initialId={lightboxId}
@@ -757,13 +764,13 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
         <div>
           <div className="image-page-eyebrow">{trashed ? "ARCHIVE · 回收站" : "COLLECTION · 全部馆藏"}</div>
           <h1>{trashed ? "回收站" : "我的图片"}</h1>
-          <p>{trashed ? "恢复误删的图片，或彻底删除不再需要的文件。" : "在装裱画廊墙与接触印相表之间切换，整理、分享或导出馆藏。"}</p>
+          {trashed && <p>恢复误删的图片，或彻底删除不再需要的文件。</p>}
         </div>
         {!trashed && <button type="button" className="image-upload-primary" onClick={() => setUploadFiles([])}>+ 上传图片</button>}
       </div>
 
       <div className="image-overview" aria-live="polite">
-        <span className="image-total">已加载 {items.length} / 共 <strong>{total}</strong> 张{trashed ? "待处理图片" : "图片"}</span>
+        <span className="image-total">已加载 {scopeReady ? items.length : 0} / 共 <strong>{scopeReady ? total : 0}</strong> 张{trashed ? "待处理图片" : "图片"}</span>
         {usage && usage.quotaBytes > 0 && (
           <span
             className={`image-quota${usage.usedBytes >= usage.quotaBytes ? " is-full" : ""}`}
@@ -772,7 +779,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
             已用 {formatBytes(usage.usedBytes)} / {formatBytes(usage.quotaBytes)}
           </span>
         )}
-        {loading && items.length > 0 && <span className="image-updating" role="status">更新中…</span>}
+        <span className="image-updating">{loading && scopeReady ? "更新中…" : ""}</span>
       </div>
 
       <section className="image-filter-panel" aria-label="搜索与筛选">
@@ -796,26 +803,35 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
             <option value="size">按文件大小</option>
           </select>
           <details className="image-tag-filter">
-            <summary>标签筛选{tagFilter.length > 0 ? `（${tagFilter.length}）` : ""}</summary>
+            <summary>
+              标签筛选
+              <span className="image-tag-filter-count">
+                {tagFilter.length > 0 ? <span aria-label={`已选 ${tagFilter.length} 个标签`}>{tagFilter.length}</span> : null}
+              </span>
+            </summary>
             <div className="image-tag-filter-options">
               <input className="image-tag-search" value={tagQuery} onChange={(event) => setTagQuery(event.target.value)} placeholder="搜索标签" aria-label="搜索标签" />
-              {tagCandidates.map((tag) => <label key={tag}>
-                <input type="checkbox" checked={tagFilter.includes(tag)} disabled={!tagFilter.includes(tag) && tagFilter.length >= MAX_IMAGE_TAGS}
-                  onChange={(event) => setTagFilter((current) => event.target.checked ? [...current, tag] : current.filter((entry) => entry !== tag))} />
-                <span>{tag}</span>
-              </label>)}
-              {tagCandidates.length === 0 && <span>{tagQuery.trim() ? "没有匹配的标签" : "暂无标签"}</span>}
-              {tagFilter.length >= MAX_IMAGE_TAGS && <span className="image-help">最多同时筛选 {MAX_IMAGE_TAGS} 个标签</span>}
-              {tagFilter.length > 0 && <button type="button" className="image-button" onClick={() => setTagFilter([])}>清空标签筛选</button>}
+              <div className="image-tag-filter-list">
+                {tagCandidates.map((tag) => <label key={tag}>
+                  <input type="checkbox" checked={tagFilter.includes(tag)} disabled={!tagFilter.includes(tag) && tagFilter.length >= MAX_IMAGE_TAGS}
+                    onChange={(event) => setTagFilter((current) => event.target.checked ? [...current, tag] : current.filter((entry) => entry !== tag))} />
+                  <span>{tag}</span>
+                </label>)}
+                {tagCandidates.length === 0 && <span>{tagQuery.trim() ? "没有匹配的标签" : "暂无标签"}</span>}
+              </div>
+              <div className="image-tag-filter-footer">
+                <select aria-label="标签匹配方式" value={tagMatch} disabled={tagFilter.length < 2} onChange={(event) => setTagMatch(event.target.value as "any" | "all")}>
+                  <option value="any">包含任意标签</option>
+                  <option value="all">包含全部标签</option>
+                </select>
+                <button type="button" className="image-secondary-button" disabled={tagFilter.length === 0} onClick={() => setTagFilter([])}>清空标签</button>
+              </div>
+              <span className="image-help">最多同时筛选 {MAX_IMAGE_TAGS} 个标签</span>
             </div>
           </details>
-          {tagFilter.length > 0 && <select aria-label="标签匹配方式" value={tagMatch} onChange={(event) => setTagMatch(event.target.value as "any" | "all")}>
-            <option value="any">包含任意标签</option>
-            <option value="all">包含全部标签</option>
-          </select>}
         </div>
 
-        {(queryInput.trim() || (!trashed && visibility !== "all") || tagFilter.length > 0) && (
+        {(queryInput.trim() || (!trashed && visibility !== "all")) && (
           <div className="image-active-filters" aria-label="当前筛选条件">
             {queryInput.trim() && <button type="button" className="image-filter-chip" onClick={clearSearchFilter} aria-label={`移除文件名筛选：${queryInput.trim()}`}>
               文件名：{queryInput.trim()} <span aria-hidden="true">×</span>
@@ -823,9 +839,6 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
             {!trashed && visibility !== "all" && <button type="button" className="image-filter-chip" onClick={() => setVisibility("all")} aria-label={`移除可见状态筛选：${visibility === "visible" ? "仅可见" : "仅不可见"}`}>
               状态：{visibility === "visible" ? "仅可见" : "仅不可见"} <span aria-hidden="true">×</span>
             </button>}
-            {tagFilter.map((tag) => <button type="button" className="image-filter-chip" key={tag} onClick={() => removeTagFilter(tag)} aria-label={`移除标签筛选：${tag}`}>
-              标签（{tagMatch === "all" ? "全部匹配" : "任意匹配"}）：{tag} <span aria-hidden="true">×</span>
-            </button>)}
             <button type="button" className="image-filter-clear" onClick={clearFilters}>清除全部筛选</button>
           </div>
         )}
@@ -839,7 +852,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
             onClick={() => setTrashed((current) => !current)}
             aria-pressed={trashed}
           >
-            {trashed ? "← 返回我的图片" : "🗑 回收站"}
+            {trashed ? "返回我的图片" : "回收站"}
           </button>
           {!trashed && (
             <button
@@ -849,7 +862,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
               title={canExportAll ? undefined : "还没有可导出的图片"}
               onClick={() => setExportRequest({ mode: "all", ids: [] })}
             >
-              ⬇ 导出全部
+              导出全部
             </button>
           )}
           <div className="mode-switch" role="group" aria-label="视图模式">
@@ -859,7 +872,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
               aria-pressed={viewMode === "wall"}
               onClick={() => changeViewMode("wall")}
             >
-              画廊墙
+              画廊视图
             </button>
             <button
               type="button"
@@ -867,7 +880,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
               aria-pressed={viewMode === "sheet"}
               onClick={() => changeViewMode("sheet")}
             >
-              接触印相表
+              列表视图
             </button>
           </div>
         </div>
@@ -877,10 +890,10 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
             <input
               type="checkbox"
               checked={allLoadedSelected}
-              disabled={items.length === 0}
+              disabled={!scopeReady || items.length === 0}
               onChange={() => setSelected(allLoadedSelected ? new Set() : new Set(items.map((image) => image.id)))}
             />
-            全选已加载（{items.length}）
+            全选已加载（{scopeReady ? items.length : 0}）
           </label>
           <span>
             {trashed
@@ -901,35 +914,39 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
         <button type="button" className="image-button" onClick={() => void reloadTags()}>重试加载标签</button>
       </div>}
 
-      {selected.size > 0 && (
-        <div className="batch-toolbar">
-          <strong>已选择 {selected.size} 张</strong>
-          {trashed ? (
-            <>
-              <button style={btn("outline")} disabled={batching} onClick={() => runBatch([...selected], "restore")}>恢复</button>
-              <button style={btn("danger")} disabled={batching} onClick={() => runBatch([...selected], "purge")}>彻底删除</button>
-            </>
-          ) : (
-            <>
-              {singleSelected && (
-                <>
-                  <button style={btn("primary")} disabled={batching} onClick={() => void copyMarkdown(singleSelected)}>复制 Markdown</button>
-                  <button style={btn("outline")} disabled={batching} onClick={() => void copyUrl(singleSelected)}>复制链接</button>
-                </>
-              )}
-              <button style={btn("outline")} disabled={batching} onClick={() => runBatch([...selected], "visibility", true)}>设为可见</button>
-              <button style={btn("ghost")} disabled={batching} onClick={() => runBatch([...selected], "visibility", false)}>设为不可见</button>
-              <button style={btn("outline")} disabled={batching} onClick={() => setTagEditing({ ids: [...selected] })}>编辑标签</button>
-              <button style={btn("outline")} disabled={batching} onClick={() => setExportRequest({ mode: "selected", ids: [...selected] })}>⬇ 导出选中</button>
-              <button style={btn("danger")} disabled={batching} onClick={() => runBatch([...selected], "delete")}>删除</button>
-              {selected.size > EXPORT_SELECTED_MAX && <span className="export-limit-hint">导出选中一次最多 {EXPORT_SELECTED_MAX} 张</span>}
-            </>
-          )}
-          <button style={btn("ghost")} disabled={batching} onClick={() => setSelected(new Set())}>取消选择</button>
-        </div>
+      {scopeReady && selected.size > 0 && (
+        <section className="batch-toolbar" aria-label="图片批量操作">
+          <div className="batch-toolbar-heading">
+            <strong role="status">已选择 {selected.size} 张</strong>
+            <button type="button" className="batch-toolbar-clear" disabled={batching} onClick={() => setSelected(new Set())}>取消选择</button>
+          </div>
+          <div className="batch-toolbar-actions">
+            {trashed ? (
+              <>
+                <button type="button" className="image-secondary-button" disabled={batching} onClick={() => runBatch([...selected], "restore")}>恢复</button>
+                <button type="button" className="image-secondary-button is-danger" disabled={batching} onClick={() => runBatch([...selected], "purge")}>彻底删除</button>
+              </>
+            ) : (
+              <>
+                {singleSelected && (
+                  <>
+                    <button type="button" className="image-secondary-button" disabled={batching} onClick={() => void copyMarkdown(singleSelected)}>复制 Markdown</button>
+                    <button type="button" className="image-secondary-button" disabled={batching} onClick={() => void copyUrl(singleSelected)}>复制链接</button>
+                  </>
+                )}
+                <button type="button" className="image-secondary-button" disabled={batching} onClick={() => runBatch([...selected], "visibility", true)}>设为可见</button>
+                <button type="button" className="image-secondary-button" disabled={batching} onClick={() => runBatch([...selected], "visibility", false)}>设为不可见</button>
+                <button type="button" className="image-secondary-button" disabled={batching} onClick={() => setTagEditing({ ids: [...selected] })}>编辑标签</button>
+                <button type="button" className="image-secondary-button" disabled={batching} onClick={() => setExportRequest({ mode: "selected", ids: [...selected] })}>导出选中</button>
+                <button type="button" className="image-secondary-button is-danger" disabled={batching} onClick={() => runBatch([...selected], "delete")}>移入回收站</button>
+              </>
+            )}
+          </div>
+          {!trashed && selected.size > EXPORT_SELECTED_MAX && <span className="export-limit-hint">导出选中一次最多 {EXPORT_SELECTED_MAX} 张</span>}
+        </section>
       )}
 
-      {loading && items.length === 0 && (
+      {loading && !scopeReady && (
         <div role="status" aria-label="正在加载图片列表">
           <ImageGridSkeleton />
         </div>
@@ -941,16 +958,16 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
           <button type="button" className="image-button" onClick={() => void reload()}>重试</button>
         </div>
       )}
-      {!loading && !loadError && items.length === 0 && (
+      {scopeReady && !loadError && items.length === 0 && (
         <div className="image-empty">
           <EmptyArt />
-          {trashed ? (
-            <p>回收站是空的</p>
-          ) : hasActiveFilter ? (
+          {hasActiveFilter ? (
             <>
               <p>没有符合条件的图片</p>
               <button type="button" className="image-button" onClick={clearFilters}>清除筛选</button>
             </>
+          ) : trashed ? (
+            <p>回收站是空的</p>
           ) : (
             <>
               <p>还没有上传图片</p>
@@ -960,7 +977,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
         </div>
       )}
 
-      {groups.map(([label, images]) => (
+      {scopeReady && groups.map(([label, images]) => (
         <section className="image-date-group" key={label ?? "all"}>
           {label && <h2>{label}<span>{images.length} 张</span></h2>}
           {viewMode === "wall" ? (
@@ -1016,7 +1033,7 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
                 <thead>
                   <tr>
                     <th className="contact-check-col" aria-label="选择" />
-                    <th>印样</th>
+                    <th>缩略图</th>
                     <th>文件名</th>
                     <th>分辨率</th>
                     <th>大小</th>
@@ -1100,9 +1117,9 @@ function ImagesTab({ uploadMaxBytes: configuredUploadMaxBytes }: { uploadMaxByte
         </section>
       ))}
 
-      {nextCursor && (
+      {scopeReady && nextCursor && (
         <div ref={loadMoreRef} style={{ textAlign: "center", marginTop: 24 }}>
-          <button style={btn("ghost")} onClick={loadMore} disabled={loadingMore}>{loadingMore ? "加载中..." : "加载更多"}</button>
+          <button style={btn("ghost")} onClick={loadMore} disabled={loading || loadingMore}>{loadingMore ? "加载中..." : "加载更多"}</button>
         </div>
       )}
 

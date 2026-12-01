@@ -890,8 +890,8 @@ function AdminUsersTab({ currentUserId }: { currentUserId: number }) {
                     )}
                 </td>
                 <td style={tdStyle}>
-                  <span className={`admin-role-badge${item.role === "ADMIN" ? " is-admin" : ""}`}>
-                    {item.role === "ADMIN" ? "管理员" : "用户"}
+                  <span className={`admin-user-role${item.role === "ADMIN" ? " is-admin" : ""}`}>
+                    {item.role === "ADMIN" ? "管理员" : "普通用户"}
                   </span>
                 </td>
                 <td style={tdStyle}>

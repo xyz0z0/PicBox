@@ -1,6 +1,6 @@
 # PicBox 浏览器前端（Go 单二进制用）
 
-PicBox 的界面是一个**构建期生成的静态 React 包**：首页、`/dashboard` 工作台（画廊墙 / 接触印相表两种视图）、
+PicBox 的界面是一个**构建期生成的静态 React 包**：首页、`/dashboard` 工作台（画廊视图 / 列表视图）、
 `/admin` 管理端、图片详情页、三个账号恢复页都沿用 PicHome 原版组件与原样式表（现位于本目录的
 `app/`、`lib/`），只改了产品名与路径。构建产物是 `dist/index.html + dist/assets/*`，由 `embed.go` 嵌入 Go 二进制，
 `internal/server/web.go` 直接对外提供；浏览器只与同源 `/api/*` 通信。
